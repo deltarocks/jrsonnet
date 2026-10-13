@@ -47,11 +47,6 @@ pub use jrsonnet_ir::{
 };
 #[doc(hidden)]
 pub use jrsonnet_macros;
-
-#[cfg(not(any(feature = "ir-parser", feature = "peg-parser")))]
-compile_error!("at least one of `ir-parser` or `peg-parser` features must be enabled");
-
-pub use error::SyntaxError;
 pub use obj::*;
 pub use rustc_hash;
 use rustc_hash::FxHashMap;
@@ -60,66 +55,6 @@ pub use tla::apply_tla;
 pub use val::{Thunk, Val};
 
 pub mod analyze;
-use self::analyze::{LExpr, analyze_root};
-use crate::gc::WithCapacityExt as _;
-
-#[allow(clippy::needless_return)]
-pub(crate) fn parse_jsonnet(code: &str, source: Source) -> Result<Expr, SyntaxError> {
-	#[cfg(feature = "peg-parser")]
-	{
-		use std::sync::LazyLock;
-		static USE_LEGACY_PARSER: LazyLock<bool> =
-			LazyLock::new(|| std::env::var_os("JRSONNET_LEGACY_PARSER").is_some());
-
-		if *USE_LEGACY_PARSER {
-			return parse_peg(code, source);
-		}
-	}
-	#[cfg(feature = "ir-parser")]
-	{
-		return parse_ir(code, source);
-	}
-	#[cfg(feature = "peg-parser")]
-	{
-		return parse_peg(code, source);
-	}
-}
-
-#[cfg(feature = "ir-parser")]
-fn parse_ir(code: &str, source: Source) -> Result<Expr, SyntaxError> {
-	jrsonnet_ir_parser::parse(code, &jrsonnet_ir_parser::ParserSettings { source }).map_err(|e| {
-		SyntaxError {
-			message: e.message,
-			location: e.location,
-		}
-	})
-}
-
-#[cfg(feature = "peg-parser")]
-fn parse_peg(code: &str, source: Source) -> Result<Expr, SyntaxError> {
-	jrsonnet_peg_parser::parse(code, &jrsonnet_peg_parser::ParserSettings { source }).map_err(|e| {
-		let message = e
-			.expected
-			.tokens()
-			.find(|t| t.starts_with("!!!"))
-			.map_or_else(
-				|| {
-					format!(
-						"expected {}, got {:?}",
-						e.expected,
-						code.chars()
-							.nth(e.location.0)
-							.map_or_else(|| "EOF".into(), |c: char| c.to_string())
-					)
-				},
-				|v| v[3..].into(),
-			);
-		SyntaxError {
-			message,
-			location: e.location,
-		}
-	})
-}
 
 cc_dyn!(
 	#[derive(Clone)]
@@ -164,6 +99,23 @@ impl MaybeUnbound {
 }
 
 cc_dyn!(CcContextInitializer, ContextInitializer);
+use self::analyze::analyze_root;
+use crate::{
+	gc::{GcVec, Global, Local, RootClone as _, Scope, WithCapacityExt as _, scope, with_scope},
+	lir::{Code, Lir},
+	val::{HeapThunk, HeapVal},
+};
+
+pub(crate) fn parse_jsonnet<'a>(
+	code: &'a str,
+	source: &Source,
+	arena: &'a Bump,
+) -> Result<Expr<'a>, SyntaxError> {
+	jrsonnet_ir_parser::parse(code, arena).map_err(|e| SyntaxError {
+		message: e.message,
+		location: SourceSpan(source.clone(), e.location.0, e.location.1),
+	})
+}
 
 /// During import, this trait will be called to create initial context for file.
 /// It may initialize global variables, stdlib for example.

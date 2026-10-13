@@ -16,15 +16,11 @@ build = "build.rs"
 workspace = true
 
 [features]
-default = ["explaining-traces", "ir-parser"]
+default = ["explaining-traces"]
 # Rustc-like trace visualization
 explaining-traces = ["hi-doc"]
 # Allows library authors to throw custom errors
 anyhow-error = ["anyhow"]
-# Use hand-written recursive descent parser
-ir-parser = ["dep:jrsonnet-ir-parser"]
-# Use PEG parser
-peg-parser = ["dep:jrsonnet-peg-parser"]
 
 experimental = [
   "exp-preserve-order",
@@ -36,29 +32,21 @@ experimental = [
 # Allows to preserve field order in objects
 exp-preserve-order = []
 # Implements field destructuring
-exp-destruct = [
-  "jrsonnet-peg-parser?/exp-destruct",
-  "jrsonnet-ir-parser?/exp-destruct",
-]
+exp-destruct = ["jrsonnet-ir-parser/exp-destruct"]
 # Iteration over objects using [key]: value syntax
 exp-object-iteration = [
   "jrsonnet-ir/exp-object-iteration",
-  "jrsonnet-peg-parser?/exp-object-iteration",
-  "jrsonnet-ir-parser?/exp-object-iteration",
+  "jrsonnet-ir-parser/exp-object-iteration",
 ]
 # Bigint type
 exp-bigint = ["jrsonnet-types/exp-bigint"]
 # obj?.field, obj?.['field']
-exp-null-coaelse = [
-  "jrsonnet-peg-parser?/exp-null-coaelse",
-  "jrsonnet-ir-parser?/exp-null-coaelse",
-]
+exp-null-coaelse = ["jrsonnet-ir-parser/exp-null-coaelse"]
 
 [dependencies]
 jrsonnet-interner.workspace = true
 jrsonnet-ir.workspace = true
-jrsonnet-peg-parser = { workspace = true, optional = true }
-jrsonnet-ir-parser = { workspace = true, optional = true }
+jrsonnet-ir-parser.workspace = true
 jrsonnet-types.workspace = true
 jrsonnet-macros.workspace = true
 jrsonnet-gcmodule.workspace = true

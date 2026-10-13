@@ -5,7 +5,6 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["ir-parser"]
 experimental = [
   "exp-destruct",
   "exp-null-coaelse",
@@ -13,8 +12,6 @@ experimental = [
   "exp-bigint",
   "exp-regex",
 ]
-ir-parser = ["jrsonnet-evaluator/ir-parser"]
-peg-parser = ["jrsonnet-evaluator/peg-parser"]
 exp-destruct = ["jrsonnet-evaluator/exp-destruct"]
 exp-null-coaelse = ["jrsonnet-evaluator/exp-null-coaelse"]
 exp-preserve-order = ["jrsonnet-stdlib/exp-preserve-order"]

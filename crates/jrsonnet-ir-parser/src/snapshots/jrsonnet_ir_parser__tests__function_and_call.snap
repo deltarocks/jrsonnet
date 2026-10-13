@@ -1,23 +1,22 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1118
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 LocalExpr(
     [
         Function {
-            name: "f" from virtual:<test>:6-7,
+            name: "f" from 6-7,
             params: ExprParams {
                 exprs: [
                     ExprParam {
                         destruct: Full(
-                            "x" from virtual:<test>:8-9,
+                            "x" from 8-9,
                         ),
                         default: None,
                     },
                     ExprParam {
                         destruct: Full(
-                            "y" from virtual:<test>:11-12,
+                            "y" from 11-12,
                         ),
                         default: Some(
                             Trivial(
@@ -28,32 +27,16 @@ LocalExpr(
                         ),
                     },
                 ],
-                signature: FunctionSignature(
-                    [
-                        ParamParse {
-                            name: Named(
-                                "x",
-                            ),
-                            default: None,
-                        },
-                        ParamParse {
-                            name: Named(
-                                "y",
-                            ),
-                            default: Exists,
-                        },
-                    ],
-                ),
                 binds_len: 2,
             },
             value: BinaryOp(
                 BinaryOp {
                     lhs: Var(
-                        "x" from virtual:<test>:18-19,
+                        "x" from 18-19,
                     ),
                     op: Add,
                     rhs: Var(
-                        "y" from virtual:<test>:22-23,
+                        "y" from 22-23,
                     ),
                 },
             ),
@@ -61,7 +44,7 @@ LocalExpr(
     ],
     Apply(
         Var(
-            "f" from virtual:<test>:25-26,
+            "f" from 25-26,
         ),
         ArgsDesc {
             unnamed: [
@@ -81,7 +64,7 @@ LocalExpr(
                     ),
                 ),
             ],
-        } from virtual:<test>:26-34,
+        } from 26-34,
         false,
     ),
 )

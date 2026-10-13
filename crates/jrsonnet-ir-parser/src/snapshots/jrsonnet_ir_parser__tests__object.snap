@@ -1,7 +1,6 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1112
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 Obj(
     MemberList(
@@ -12,7 +11,7 @@ Obj(
                 FieldMember {
                     name: Fixed(
                         "a",
-                    ) from virtual:<test>:1-2,
+                    ) from 1-2,
                     plus: false,
                     params: None,
                     visibility: Normal,
@@ -25,7 +24,7 @@ Obj(
                 FieldMember {
                     name: Fixed(
                         "b",
-                    ) from virtual:<test>:7-8,
+                    ) from 7-8,
                     plus: false,
                     params: None,
                     visibility: Hidden,
@@ -38,7 +37,7 @@ Obj(
                 FieldMember {
                     name: Fixed(
                         "c",
-                    ) from virtual:<test>:14-15,
+                    ) from 14-15,
                     plus: false,
                     params: None,
                     visibility: Unhide,

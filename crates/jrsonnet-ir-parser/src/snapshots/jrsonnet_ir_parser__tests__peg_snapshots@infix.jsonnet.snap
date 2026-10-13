@@ -1,7 +1,7 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
 expression: v
-input_file: crates/jrsonnet-peg-parser/src/tests/infix.jsonnet
+input_file: crates/jrsonnet-ir-parser/src/tests/infix.jsonnet
 ---
 Arr(
     [
@@ -10,14 +10,14 @@ Arr(
                 lhs: UnaryOp(
                     Not,
                     Var(
-                        "a" from virtual:<test>:3-4,
+                        "a" from 3-4,
                     ),
                 ),
                 op: And,
                 rhs: UnaryOp(
                     Not,
                     Var(
-                        "b" from virtual:<test>:9-10,
+                        "b" from 9-10,
                     ),
                 ),
             },
@@ -27,13 +27,13 @@ Arr(
             BinaryOp(
                 BinaryOp {
                     lhs: Var(
-                        "a" from virtual:<test>:13-14,
+                        "a" from 13-14,
                     ),
                     op: Div,
                     rhs: UnaryOp(
                         Not,
                         Var(
-                            "b" from virtual:<test>:18-19,
+                            "b" from 18-19,
                         ),
                     ),
                 },
@@ -44,7 +44,7 @@ Arr(
             UnaryOp(
                 Not,
                 Var(
-                    "a" from virtual:<test>:23-24,
+                    "a" from 23-24,
                 ),
             ),
         ),

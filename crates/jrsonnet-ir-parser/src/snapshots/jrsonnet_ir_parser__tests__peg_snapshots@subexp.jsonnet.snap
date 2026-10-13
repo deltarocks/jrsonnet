@@ -1,8 +1,7 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1184
 expression: v
-input_file: crates/jrsonnet-peg-parser/src/tests/subexp.jsonnet
+input_file: crates/jrsonnet-ir-parser/src/tests/subexp.jsonnet
 ---
 BinaryOp(
     BinaryOp {
@@ -21,7 +20,7 @@ BinaryOp(
                     locals: [
                         Field {
                             into: Full(
-                                "x" from virtual:<test>:11-12,
+                                "x" from 11-12,
                             ),
                             value: Trivial(
                                 Num(
@@ -35,12 +34,12 @@ BinaryOp(
                         FieldMember {
                             name: Fixed(
                                 "x",
-                            ) from virtual:<test>:18-19,
+                            ) from 18-19,
                             plus: false,
                             params: None,
                             visibility: Normal,
                             value: Var(
-                                "x" from virtual:<test>:21-22,
+                                "x" from 21-22,
                             ),
                         },
                     ],

@@ -1,20 +1,20 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 BinaryOp(
     BinaryOp {
         lhs: UnaryOp(
             Not,
             Var(
-                "a" from virtual:<test>:1-2,
+                "a" from 1-2,
             ),
         ),
         op: And,
         rhs: UnaryOp(
             Not,
             Var(
-                "b" from virtual:<test>:7-8,
+                "b" from 7-8,
             ),
         ),
     },

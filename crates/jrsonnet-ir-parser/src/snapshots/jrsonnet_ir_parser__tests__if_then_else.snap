@@ -1,12 +1,11 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1124
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 IfElse(
     IfElse {
         cond: IfSpecData {
-            span: virtual:<test>:0-2,
+            span: 0-2,
             cond: Trivial(
                 Bool(
                     true,

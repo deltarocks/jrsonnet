@@ -1,17 +1,16 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1143
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 Index {
     indexable: Apply(
         Index {
             indexable: Var(
-                "std" from virtual:<test>:0-3,
+                "std" from 0-3,
             ),
             parts: [
                 IndexPart {
-                    span: virtual:<test>:4-8,
+                    span: 4-8,
                     value: Trivial(
                         Str(
                             "test",
@@ -30,12 +29,12 @@ Index {
             ],
             names: [],
             values: [],
-        } from virtual:<test>:8-11,
+        } from 8-11,
         false,
     ),
     parts: [
         IndexPart {
-            span: virtual:<test>:12-17,
+            span: 12-17,
             value: Trivial(
                 Str(
                     "field",
@@ -43,7 +42,7 @@ Index {
             ),
         },
         IndexPart {
-            span: virtual:<test>:18-19,
+            span: 18-19,
             value: Trivial(
                 Num(
                     0.0,

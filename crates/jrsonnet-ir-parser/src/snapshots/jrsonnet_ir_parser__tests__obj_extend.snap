@@ -1,7 +1,6 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1149
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 ObjExtend(
     Obj(
@@ -21,7 +20,7 @@ ObjExtend(
                 FieldMember {
                     name: Fixed(
                         "x",
-                    ) from virtual:<test>:5-6,
+                    ) from 5-6,
                     plus: false,
                     params: None,
                     visibility: Normal,

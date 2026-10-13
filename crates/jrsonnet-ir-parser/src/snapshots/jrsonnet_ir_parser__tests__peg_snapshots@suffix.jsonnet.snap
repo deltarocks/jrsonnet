@@ -1,18 +1,17 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1184
 expression: v
-input_file: crates/jrsonnet-peg-parser/src/tests/suffix.jsonnet
+input_file: crates/jrsonnet-ir-parser/src/tests/suffix.jsonnet
 ---
 Arr(
     [
         Index {
             indexable: Var(
-                "std" from virtual:<test>:2-5,
+                "std" from 2-5,
             ),
             parts: [
                 IndexPart {
-                    span: virtual:<test>:6-10,
+                    span: 6-10,
                     value: Trivial(
                         Str(
                             "test",
@@ -23,7 +22,7 @@ Arr(
         },
         Apply(
             Var(
-                "std" from virtual:<test>:12-15,
+                "std" from 12-15,
             ),
             ArgsDesc {
                 unnamed: [
@@ -35,17 +34,17 @@ Arr(
                 ],
                 names: [],
                 values: [],
-            } from virtual:<test>:15-18,
+            } from 15-18,
             false,
         ),
         Apply(
             Index {
                 indexable: Var(
-                    "std" from virtual:<test>:20-23,
+                    "std" from 20-23,
                 ),
                 parts: [
                     IndexPart {
-                        span: virtual:<test>:24-28,
+                        span: 24-28,
                         value: Trivial(
                             Str(
                                 "test",
@@ -64,18 +63,18 @@ Arr(
                 ],
                 names: [],
                 values: [],
-            } from virtual:<test>:28-31,
+            } from 28-31,
             false,
         ),
         Index {
             indexable: Var(
-                "a" from virtual:<test>:33-34,
+                "a" from 33-34,
             ),
             parts: [
                 IndexPart {
-                    span: virtual:<test>:35-36,
+                    span: 35-36,
                     value: Var(
-                        "b" from virtual:<test>:35-36,
+                        "b" from 35-36,
                     ),
                 },
             ],

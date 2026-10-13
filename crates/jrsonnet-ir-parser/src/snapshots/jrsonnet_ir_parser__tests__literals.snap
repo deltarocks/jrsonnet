@@ -1,7 +1,6 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1088
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 Arr(
     [
@@ -19,15 +18,15 @@ Arr(
             ),
         ),
         Identity(
-            virtual:<test>:20-24,
+            20-24,
             This,
         ),
         Identity(
-            virtual:<test>:26-31,
+            26-31,
             Super,
         ),
         Identity(
-            virtual:<test>:33-34,
+            33-34,
             Dollar,
         ),
     ],

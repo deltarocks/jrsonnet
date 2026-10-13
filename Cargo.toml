@@ -27,7 +27,6 @@ jrsonnet-evaluator = { path = "./crates/jrsonnet-evaluator", version = "0.5.0-pr
 jrsonnet-macros = { path = "./crates/jrsonnet-macros", version = "0.5.0-pre99" }
 jrsonnet-ir = { path = "./crates/jrsonnet-ir", version = "0.5.0-pre99" }
 jrsonnet-ir-parser = { path = "./crates/jrsonnet-ir-parser", version = "0.5.0-pre99" }
-jrsonnet-peg-parser = { path = "./crates/jrsonnet-peg-parser", version = "0.5.0-pre99" }
 jrsonnet-rowan-parser = { path = "./crates/jrsonnet-rowan-parser", version = "0.5.0-pre99" }
 jrsonnet-interner = { path = "./crates/jrsonnet-interner", version = "0.5.0-pre99" }
 jrsonnet-stdlib = { path = "./crates/jrsonnet-stdlib", version = "0.5.0-pre99" }

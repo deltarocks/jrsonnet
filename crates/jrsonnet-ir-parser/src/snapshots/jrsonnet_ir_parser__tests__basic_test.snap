@@ -1,7 +1,6 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1082
-expression: "format!(\"{v:#?}\")"
+expression: v
 ---
 AssertExpr(
     AssertExpr {
@@ -14,7 +13,7 @@ AssertExpr(
                 ),
                 parts: [
                     IndexPart {
-                        span: virtual:<test>:12-17,
+                        span: 12-17,
                         value: Trivial(
                             Bool(
                                 false,
@@ -22,7 +21,7 @@ AssertExpr(
                         ),
                     },
                 ],
-            } from virtual:<test>:7-18,
+            } from 7-18,
             message: Some(
                 Trivial(
                     Bool(
