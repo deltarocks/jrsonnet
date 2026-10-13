@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow value as mutable because it is also borrowed as immutable
+  --> tests/ui/member_get_across_collect.rs:18:2
+   |
+17 |     let r = h.m.get(s);
+   |                     - immutable borrow occurs here
+18 |     force(s);
+   |     ^^^^^^^^ mutable borrow occurs here
+19 |     assert_eq!(*r, 1);
+   |     ----------------- immutable borrow later used here

@@ -22,8 +22,6 @@ workspace = true
 jrsonnet-evaluator.workspace = true
 jrsonnet-ir.workspace = true
 jrsonnet-stdlib.workspace = true
-jrsonnet-gcmodule.workspace = true
-jrsonnet-interner.workspace = true
 
 [lib]
 name = "jsonnet"
@@ -42,3 +40,4 @@ exp-preserve-order = [
   "jrsonnet-stdlib/exp-preserve-order",
 ]
 exp-destruct = ["jrsonnet-evaluator/exp-destruct"]
+mmtk = ["jrsonnet-evaluator/mmtk"]

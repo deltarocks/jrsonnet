@@ -1,0 +1,5 @@
+error: heap type `HeapThing` must use rooted name `Thing`
+ --> tests/ui/heap_prefix_rooted_mismatch.rs:4:15
+  |
+4 | #[gc(rooted = Other)]
+  |               ^^^^^

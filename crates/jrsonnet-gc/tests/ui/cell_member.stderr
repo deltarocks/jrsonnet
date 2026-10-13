@@ -1,0 +1,54 @@
+error[E0277]: `jrsonnet_gc::Member<u32>` may hold gc pointers, but is used where it won't be traced
+ --> tests/ui/cell_member.rs:5:5
+  |
+5 |     c: std::cell::RefCell<Option<Member<u32>>>,
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `NoGc` is not implemented for `jrsonnet_gc::Member<u32>`
+  |
+  = note: contents of `Rc`, `Arc`, `RefCell`, `Cell` and `OnceCell`, set elements, map keys, and `#[gc(leaf)]` or `#[derive(Leaf)]` fields are not traced
+  = note: use `GcCell`, `GcOnceCell`, `GcVec` or `GcMap` for traced containers, and `#[derive(Leaf)]` for plain data
+  = help: the following other types implement trait `NoGc`:
+            ()
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+            (A, B, C, D, E, F, G, H)
+          and $N others
+  = note: required for `Option<jrsonnet_gc::Member<u32>>` to implement `NoGc`
+  = note: required for `RefCell<Option<jrsonnet_gc::Member<u32>>>` to implement `jrsonnet_gc::Trace`
+
+error[E0277]: `jrsonnet_gc::Member<u32>` may hold gc pointers, but is used where it won't be traced
+ --> tests/ui/cell_member.rs:5:2
+  |
+3 | #[derive(Trace)]
+  |          ----- required by a bound introduced by this call
+4 | struct Holder {
+5 |     c: std::cell::RefCell<Option<Member<u32>>>,
+  |     ^ the trait `NoGc` is not implemented for `Option<jrsonnet_gc::Member<u32>>`
+  |
+  = note: the trait bound `Option<jrsonnet_gc::Member<u32>>: NoGc` is not satisfied
+  = note: required for `Option<jrsonnet_gc::Member<u32>>` to implement `NoGc`
+  = note: required for `RefCell<Option<jrsonnet_gc::Member<u32>>>` to implement `jrsonnet_gc::Trace`
+help: consider borrowing here
+  |
+5 |     &c: std::cell::RefCell<Option<Member<u32>>>,
+  |     +
+
+error[E0277]: the trait bound `Option<jrsonnet_gc::Member<u32>>: Clone` is not satisfied
+ --> tests/ui/cell_member.rs:5:2
+  |
+3 | #[derive(Trace)]
+  |          ----- required by a bound introduced by this call
+4 | struct Holder {
+5 |     c: std::cell::RefCell<Option<Member<u32>>>,
+  |     ^ the trait `Clone` is not implemented for `Option<jrsonnet_gc::Member<u32>>`
+  |
+  = note: required for `Option<jrsonnet_gc::Member<u32>>` to implement `Clone`
+  = note: 1 redundant requirement hidden
+  = note: required for `RefCell<Option<jrsonnet_gc::Member<u32>>>` to implement `Clone`
+help: consider borrowing here
+  |
+5 |     &c: std::cell::RefCell<Option<Member<u32>>>,
+  |     +

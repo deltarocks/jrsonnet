@@ -1,0 +1,22 @@
+error[E0277]: drop glue of `Rc<str>` may not run on a gc worker thread
+ --> tests/ui/send_drop_rc.rs:3:10
+  |
+3 | #[derive(Trace)]
+  |          ^^^^^ the trait `SendDrop` is not implemented for `Rc<str>`
+  |
+  = note: declare the containing type #[gc(drop = deferred)], or make this type send-droppable
+  = help: the following other types implement trait `SendDrop`:
+            ()
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+            (A, B, C, D, E, F, G, H)
+          and $N others
+  = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: add `#![feature(trivial_bounds)]` to the crate attributes to enable
+  |
+1 + #![feature(trivial_bounds)]
+  |

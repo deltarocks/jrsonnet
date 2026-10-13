@@ -1,0 +1,11 @@
+error[E0499]: cannot borrow `heap` as mutable more than once at a time
+ --> tests/ui/heap_collect_while_scope.rs:7:2
+  |
+5 |     scope!(let s, &mut heap);
+  |                   --------- first mutable borrow occurs here
+6 |     let a = s.alloc(1u32);
+7 |     heap.collect();
+  |     ^^^^ second mutable borrow occurs here
+8 |     assert_eq!(*a, 1);
+9 | }
+  | - first borrow might be used here, when `__jrsonnet_gc_storage` is dropped and runs the `Drop` code for type `ScopeStorage`

@@ -1,0 +1,9 @@
+error[E0502]: cannot borrow value as mutable because it is also borrowed as immutable
+  --> tests/ui/member_get_across_alloc.rs:14:15
+   |
+13 |     let r = h.m.get(s);
+   |                     - immutable borrow occurs here
+14 |     let _other = s.alloc(2u32);
+   |                  ^^^^^^^^^^^^^ mutable borrow occurs here
+15 |     assert_eq!(*r, 1);
+   |     ----------------- immutable borrow later used here

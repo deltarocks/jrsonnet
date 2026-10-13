@@ -12,6 +12,9 @@ experimental = [
   "exp-bigint",
   "exp-regex",
 ]
+gc-stress = ["jrsonnet-evaluator/gc-stress"]
+gc-move-stress = ["gc-stress", "jrsonnet-evaluator/gc-move-stress"]
+mmtk = ["jrsonnet-evaluator/mmtk"]
 exp-destruct = ["jrsonnet-evaluator/exp-destruct"]
 exp-null-coaelse = ["jrsonnet-evaluator/exp-null-coaelse"]
 exp-preserve-order = ["jrsonnet-stdlib/exp-preserve-order"]
@@ -23,7 +26,6 @@ workspace = true
 
 [dependencies]
 jrsonnet-evaluator.workspace = true
-jrsonnet-gcmodule.workspace = true
 jrsonnet-stdlib.workspace = true
 mimalloc.workspace = true
 rstest.workspace = true

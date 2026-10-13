@@ -36,7 +36,8 @@ jrsonnet-formatter = { path = "./crates/jrsonnet-formatter", version = "0.5.0-pr
 jrsonnet-lexer = { path = "./crates/jrsonnet-lexer", version = "0.5.0-pre99" }
 jrsonnet-pkg = { path = "./crates/jrsonnet-pkg", version = "0.5.0-pre99" }
 jrsonnet-pack = { path = "./crates/jrsonnet-pack", version = "0.5.0-pre99" }
-jrsonnet-gcmodule = { version = "0.5.0" }
+jrsonnet-gc = { path = "./crates/jrsonnet-gc", version = "0.5.0-pre99" }
+jrsonnet-gc-derive = { path = "./crates/jrsonnet-gc-derive", version = "0.5.0-pre99" }
 # Diagnostics.
 # hi-doc is my library, which handles text formatting very well, but isn't polished enough yet
 # Previous implementation was based on annotate-snippets, which I don't like for many reasons.
@@ -49,6 +50,10 @@ hi-doc = { version = "0.4.0", default-features = false }
 # CLI
 clap = "4.5"
 clap_complete = "4.5"
+
+# GC
+jrsonnet-gcmodule = { version = "0.5.0" }
+mmtk = { version = "=0.33.0", default-features = false }
 
 # Parsing, manifestification is implemented manually everywhere
 serde = "1.0.228"
@@ -91,6 +96,7 @@ indoc = "2.0"
 tempfile = "3.24"
 pathdiff = "0.2.3"
 hashbrown = "0.17.0"
+allocator-api2 = { version = "0.2.21", default-features = false, features = ["alloc"] }
 static_assertions = "1.1"
 rustc-hash = "2.1"
 num-bigint = "0.5.1"
@@ -113,6 +119,7 @@ syn-dissect-closure = "0.2.1"
 # Tests/benchmarks
 insta = { version = "1.46", features = ["glob"] }
 criterion = { version = "0.8" }
+trybuild = "1.0"
 strip-ansi-escapes = "0.2.1"
 nix = { version = "0.31", features = ["process"] }
 

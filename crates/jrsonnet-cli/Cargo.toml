@@ -34,6 +34,5 @@ exp-regex = ["jrsonnet-stdlib/exp-regex"]
 jrsonnet-evaluator = { workspace = true, features = ["explaining-traces"] }
 jrsonnet-ir.workspace = true
 jrsonnet-stdlib.workspace = true
-jrsonnet-gcmodule.workspace = true
 
 clap = { workspace = true, features = ["derive"] }

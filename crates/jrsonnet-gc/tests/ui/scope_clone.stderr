@@ -1,0 +1,5 @@
+error[E0599]: no method named `clone` found for mutable reference `&mut jrsonnet_gc::Scope<'_>` in the current scope
+ --> tests/ui/scope_clone.rs:6:13
+  |
+6 |     let s2 = s.clone();
+  |                ^^^^^ method not found in `&mut jrsonnet_gc::Scope<'_>`

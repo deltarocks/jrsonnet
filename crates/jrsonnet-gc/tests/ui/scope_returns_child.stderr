@@ -1,0 +1,13 @@
+error[E0716]: temporary value dropped while borrowed
+ --> tests/ui/scope_returns_child.rs:7:4
+  |
+6 |         let leaked = {
+  |             ------ borrow later stored here
+7 |             scope!(let c, s);
+  |             ^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+8 |             c.alloc(1u32)
+9 |         };
+  |         - temporary value is freed at the end of this statement
+  |
+  = note: consider using a `let` binding to create a longer lived value
+  = note: this error originates in the macro `scope` (in Nightly builds, run with -Z macro-backtrace for more info)

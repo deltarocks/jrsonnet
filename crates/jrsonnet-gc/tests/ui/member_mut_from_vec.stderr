@@ -1,0 +1,14 @@
+error[E0277]: the trait bound `jrsonnet_gc::Member<u32>: Clone` is not satisfied
+  --> tests/ui/member_mut_from_vec.rs:15:42
+   |
+15 |     let stolen: Option<Member<u32>> = items.to_vec().pop();
+   |                                             ^^^^^^ the trait `Clone` is not implemented for `jrsonnet_gc::Member<u32>`
+   |
+note: required by a bound in `std::slice::<impl [T]>::to_vec`
+  --> $RUST/alloc/src/slice.rs
+   |
+   |     pub fn to_vec(&self) -> Vec<T>
+   |            ------ required by a bound in this associated function
+   |     where
+   |         T: Clone,
+   |            ^^^^^ required by this bound in `std::slice::<impl [T]>::to_vec`

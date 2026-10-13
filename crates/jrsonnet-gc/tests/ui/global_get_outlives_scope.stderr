@@ -1,0 +1,27 @@
+error[E0716]: temporary value dropped while borrowed
+  --> tests/ui/global_get_outlives_scope.rs:10:3
+   |
+ 9 |     let r = {
+   |         - borrow later stored here
+10 |         scope!(let s, &mut heap);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+11 |         g.get(s)
+12 |     };
+   |     - temporary value is freed at the end of this statement
+   |
+   = note: consider using a `let` binding to create a longer lived value
+   = note: this error originates in the macro `scope` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0716]: temporary value dropped while borrowed
+  --> tests/ui/global_get_outlives_scope.rs:10:3
+   |
+ 9 |     let r = {
+   |         - borrow later stored here
+10 |         scope!(let s, &mut heap);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+11 |         g.get(s)
+12 |     };
+   |     - temporary value is freed at the end of this statement
+   |
+   = note: consider using a `let` binding to create a longer lived value
+   = note: this error originates in the macro `scope` (in Nightly builds, run with -Z macro-backtrace for more info)

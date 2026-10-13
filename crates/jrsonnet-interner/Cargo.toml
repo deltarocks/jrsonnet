@@ -13,7 +13,4 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-jrsonnet-gcmodule.workspace = true
-
-rustc-hash.workspace = true
-hashbrown = { workspace = true, features = ["inline-more"] }
+jrsonnet-gc.workspace = true

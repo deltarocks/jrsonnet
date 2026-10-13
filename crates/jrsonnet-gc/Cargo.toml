@@ -1,0 +1,35 @@
+[package]
+name = "jrsonnet-gc"
+description = "Tracing garbage collector with handle-scope rooting"
+keywords = ["gc", "garbage-collector", "jsonnet"]
+categories = ["memory-management"]
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+mmtk = ["dep:mmtk"]
+gc-stress = []
+gc-move-stress = ["gc-stress"]
+
+[dependencies]
+jrsonnet-gc-derive.workspace = true
+hashbrown.workspace = true
+allocator-api2.workspace = true
+rustc-hash.workspace = true
+mmtk = { workspace = true, optional = true, features = ["object_pinning"] }
+
+[dev-dependencies]
+mimalloc.workspace = true
+jrsonnet-gcmodule.workspace = true
+criterion.workspace = true
+trybuild.workspace = true
+
+[[bench]]
+name = "interp"
+harness = false
