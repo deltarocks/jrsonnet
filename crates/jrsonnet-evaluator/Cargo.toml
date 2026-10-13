@@ -47,6 +47,7 @@ exp-null-coaelse = ["jrsonnet-ir-parser/exp-null-coaelse"]
 jrsonnet-interner.workspace = true
 jrsonnet-ir.workspace = true
 jrsonnet-ir-parser.workspace = true
+bumpalo.workspace = true
 jrsonnet-types.workspace = true
 jrsonnet-macros.workspace = true
 jrsonnet-gcmodule.workspace = true

@@ -18,9 +18,9 @@ exp-object-iteration = ["jrsonnet-ir/exp-object-iteration"]
 
 [dependencies]
 insta.workspace = true
-jrsonnet-gcmodule.workspace = true
 jrsonnet-ir.workspace = true
 jrsonnet-lexer.workspace = true
+bumpalo.workspace = true
 
 [lints]
 workspace = true

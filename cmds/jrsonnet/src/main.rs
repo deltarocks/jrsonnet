@@ -214,12 +214,8 @@ fn main_real(opts: Opts) -> Result<(), Error> {
 
 	#[cfg(feature = "exp-apply")]
 	for apply in opts.input.exp_apply {
-		use jrsonnet_evaluator::{InitialUnderscore, Thunk};
-		val = s.evaluate_snippet_with(
-			"<exp_apply>".to_owned(),
-			&apply,
-			&InitialUnderscore(Thunk::evaluated(val)),
-		)?;
+		use jrsonnet_evaluator::InitialUnderscore;
+		val = s.evaluate_snippet_with("<exp_apply>".to_owned(), &apply, &InitialUnderscore(val))?;
 	}
 
 	let manifest_format = opts.manifest.manifest_format();

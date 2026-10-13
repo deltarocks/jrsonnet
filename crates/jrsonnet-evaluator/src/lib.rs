@@ -33,6 +33,7 @@ use std::{
 	rc::Rc,
 };
 
+use bumpalo::Bump;
 pub use ctx::*;
 pub use dynamic::*;
 pub use error::{Error, ErrorKind::*, Result, ResultExt, StackTraceElement};
@@ -192,7 +193,6 @@ impl_context_initializer! {
 struct FileData {
 	string: Option<IStr>,
 	bytes: Option<IBytes>,
-	parsed: Option<Rc<Expr>>,
 	evaluated: Option<Val>,
 
 	evaluating: bool,
@@ -202,7 +202,6 @@ impl FileData {
 		Self {
 			string: Some(data),
 			bytes: None,
-			parsed: None,
 			evaluated: None,
 			evaluating: false,
 		}
@@ -211,7 +210,6 @@ impl FileData {
 		Self {
 			string: None,
 			bytes: Some(data),
-			parsed: None,
 			evaluated: None,
 			evaluating: false,
 		}
@@ -348,28 +346,22 @@ impl State {
 			.get_string()
 			.ok_or_else(|| ImportBadFileUtf8(path.clone()))?;
 		let file_name = Source::new(path.clone(), code.clone());
-		if file.parsed.is_none() {
-			file.parsed = Some(
-				parse_jsonnet(&code, file_name.clone())
-					.map(Rc::new)
-					.map_err(|e| {
-						let span = e.location.clone();
-						let mut err = Error::from(ImportSyntaxError {
-							path: file_name.clone(),
-							error: Box::new(e),
-						});
-						err.trace_mut().0.push(StackTraceElement {
-							location: Some(span),
-							desc: "parse imported".to_string(),
-						});
-						err
-					})?,
-			);
-		}
-		let parsed = file.parsed.as_ref().expect("just set").clone();
 		if file.evaluating {
 			bail!(InfiniteRecursionDetected)
 		}
+		let arena = Bump::new();
+		let parsed = parse_jsonnet(&code, &file_name, &arena).map_err(|e| {
+			let span = e.location.clone();
+			let mut err = Error::from(ImportSyntaxError {
+				path: file_name.clone(),
+				error: Box::new(e),
+			});
+			err.trace_mut().0.push(StackTraceElement {
+				location: Some(span),
+				desc: "parse imported".to_string(),
+			});
+			err
+		})?;
 		file.evaluating = true;
 		// Dropping file cache guard here, as evaluation may use this map too
 		drop(file_cache);

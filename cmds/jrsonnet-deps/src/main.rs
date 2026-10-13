@@ -4,11 +4,11 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bumpalo::Bump;
 use clap::{Parser, ValueEnum};
 use jrsonnet_cli::MiscOpts;
 use jrsonnet_evaluator::{FileImportResolver, ImportResolver};
-use jrsonnet_ir::{IStr, Source, SourcePath, visit::Visitor};
-use jrsonnet_ir_parser::ParserSettings;
+use jrsonnet_ir::{IStr, SourcePath, visit::Visitor};
 use jrsonnet_pack::{bundle_onefile, bundle_playground};
 
 #[derive(Parser)]
@@ -36,9 +36,9 @@ enum BundleMode {
 }
 
 struct FoundImports(Vec<(IStr, bool)>);
-impl Visitor for FoundImports {
-	fn visit_import(&mut self, expression: bool, value: IStr) {
-		self.0.push((value, expression));
+impl Visitor<'_> for FoundImports {
+	fn visit_import(&mut self, expression: bool, value: &str) {
+		self.0.push((value.into(), expression));
 	}
 }
 
@@ -51,14 +51,8 @@ fn collect_deps(
 		.load_file_contents(source)
 		.map_err(|e| format!("{e}"))?;
 	let code = std::str::from_utf8(&contents).map_err(|e| format!("{source}: {e}"))?;
-	let code: IStr = code.into();
-	let parsed = jrsonnet_ir_parser::parse(
-		&code,
-		&ParserSettings {
-			source: Source::new(source.clone(), code.clone()),
-		},
-	)
-	.map_err(|e| format!("{source}: {e}"))?;
+	let arena = Bump::new();
+	let parsed = jrsonnet_ir_parser::parse(code, &arena).map_err(|e| format!("{source}: {e}"))?;
 
 	let mut imports = FoundImports(vec![]);
 	imports.visit_expr(&parsed);
