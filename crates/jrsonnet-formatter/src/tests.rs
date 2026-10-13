@@ -11,8 +11,8 @@ fn reformat(input: &str) -> String {
 	let (source, _) = jrsonnet_rowan_parser::parse(input);
 
 	dprint_core::formatting::format(
-		|| {
-			let mut out = PrintItems::new();
+		|arena| {
+			let mut out = PrintItems::new(arena);
 			source.print(&mut out);
 			out
 		},

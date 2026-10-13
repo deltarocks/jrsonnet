@@ -67,7 +67,7 @@ anyhow = "1.0.101"
 thiserror = "2.0.18"
 
 # Code formatting
-dprint-core = "0.71.1"
+dprint-core = "0.75.2"
 
 # Evaluator
 stacker = "0.1.23"

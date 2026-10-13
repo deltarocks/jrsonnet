@@ -1,0 +1,11 @@
+---
+source: crates/jrsonnet-formatter/src/tests.rs
+expression: reformat(&input)
+input_file: crates/jrsonnet-formatter/src/tests/object_spacing.jsonnet
+---
+{
+   a: 1,
+   b: [
+      2,
+   ],
+}

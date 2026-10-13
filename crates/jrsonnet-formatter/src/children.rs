@@ -158,7 +158,7 @@ pub fn children<T: AstNode + Debug>(
 			);
 			let last_child = current_child.replace(Child {
 				// First item should not start with newline
-				should_start_with_newline: had_some && should_start_with_newline,
+				should_start_with_newline: current_child.is_some() && should_start_with_newline,
 				triggers_multiline,
 				before_trivia,
 				value,
@@ -206,11 +206,9 @@ pub fn children<T: AstNode + Debug>(
 	}
 
 	let ending_comments = EndingComments {
-		should_start_with_newline: should_start_with_newline(
-			current_child.as_ref().map(|c| &c.inline_trivia),
-			&next,
-		)
-		.0,
+		should_start_with_newline: current_child.is_some()
+			&& should_start_with_newline(current_child.as_ref().map(|c| &c.inline_trivia), &next)
+				.0,
 		trivia: next,
 	};
 

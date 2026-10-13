@@ -1,8 +1,8 @@
-use std::{any::type_name, rc::Rc};
+use std::any::type_name;
 
 use children::{children_between, trivia_before};
 use dprint_core::formatting::{
-	ConditionResolver, ConditionResolverContext, LineNumber, PrintItems, PrintOptions,
+	Arena, ConditionResolver, ConditionResolverContext, LineNumber, PrintItems, PrintOptions,
 	condition_helpers::is_multiple_lines,
 	condition_resolvers::true_resolver,
 	ir_helpers::{new_line_group, with_indent},
@@ -28,20 +28,25 @@ mod children;
 mod comments;
 mod tests;
 
-fn with_indent_eoi(cond: ConditionResolver, o: PrintItems, e: EndingComments) -> PrintItems {
+fn with_indent_eoi<'a>(
+	cond: ConditionResolver<'a>,
+	o: PrintItems<'a>,
+	e: EndingComments,
+) -> PrintItems<'a> {
+	let arena = o.arena();
 	let end_comments_items = {
-		let mut items = PrintItems::new();
+		let mut items = PrintItems::new(arena);
 		if e.should_start_with_newline {
 			p!(&mut items, nl);
 		}
 		format_comments(&e.trivia, CommentLocation::EndOfItems, &mut items);
 		items.into_rc_path()
 	};
-	let items = new_line_group(pi!(@i; items(o) items(end_comments_items.into()))).into_rc_path();
+	let items = new_line_group(pi!(@i arena; items(o) items(end_comments_items))).into_rc_path();
 
-	let indented = with_indent(pi!(@i; nl items(items.into())));
+	let indented = with_indent(pi!(@i arena; nl items(items)));
 
-	pi!(@i; if_else("indented body", cond, items(indented))(str(" ") items(items.into())))
+	pi!(@i arena; if_else("indented body", cond, items(indented))(str(" ") items(items)))
 }
 
 pub trait Printable {
@@ -49,14 +54,14 @@ pub trait Printable {
 }
 
 macro_rules! pi {
-	(@i; $($t:tt)*) => {{
+	(@i $arena:expr; $($t:tt)*) => {{
 		#[allow(unused_mut)]
-		let mut o = dprint_core::formatting::PrintItems::new();
+		let mut o = dprint_core::formatting::PrintItems::new($arena);
 		pi!(@s; o: $($t)*);
 		o
 	}};
 	(@s; $o:ident: str($e:expr $(,)?) $($t:tt)*) => {{
-		$o.push_string($e.to_owned());
+		$o.push_str($e);
 		pi!(@s; $o: $($t)*);
 	}};
 	(@s; $o:ident: string($e:expr $(,)?) $($t:tt)*) => {{
@@ -102,9 +107,9 @@ macro_rules! pi {
 	(@s; $o:ident: if($s:literal, $cond:expr, $($i:tt)*) $($t:tt)*) => {{
 		$o.push_condition(dprint_core::formatting::conditions::if_true(
 			$s,
-			$cond.clone(),
+			$cond,
 			{
-				let mut o = PrintItems::new();
+				let mut o = PrintItems::new($o.arena());
 				p!(o, $($i)*);
 				o
 			},
@@ -114,14 +119,14 @@ macro_rules! pi {
 	(@s; $o:ident: if_else($s:literal, $cond:expr, $($i:tt)*)($($e:tt)+) $($t:tt)*) => {{
 		$o.push_condition(dprint_core::formatting::conditions::if_true_or(
 			$s,
-			$cond.clone(),
+			$cond,
 			{
-				let mut o = PrintItems::new();
+				let mut o = PrintItems::new($o.arena());
 				p!(o, $($i)*);
 				o
 			},
 			{
-				let mut o = PrintItems::new();
+				let mut o = PrintItems::new($o.arena());
 				p!(o, $($e)*);
 				o
 			},
@@ -131,13 +136,10 @@ macro_rules! pi {
 	(@s; $o:ident: if_not($s:literal, $cond:expr, $($e:tt)*) $($t:tt)*) => {{
 		$o.push_condition(dprint_core::formatting::conditions::if_true_or(
 			$s,
-			$cond.clone(),
+			$cond,
+			PrintItems::new($o.arena()),
 			{
-				let o = PrintItems::new();
-				o
-			},
-			{
-				let mut o = PrintItems::new();
+				let mut o = PrintItems::new($o.arena());
 				p!(o, $($e)*);
 				o
 			},
@@ -149,7 +151,8 @@ macro_rules! pi {
 		pi!(@s; $o: $($t)*);
 	}};
 	(@s; $o:ident: items($expr:expr) $($t:tt)*) => {{
-		$o.extend($expr);
+		let arena = $o.arena();
+		$o.extend(dprint_core::formatting::IntoPrintItems::into_print_items($expr, arena));
 		pi!(@s; $o: $($t)*);
 	}};
 	(@s; $o:ident: if ($e:expr)($($then:tt)*) $($t:tt)*) => {{
@@ -354,8 +357,12 @@ impl Printable for ParamsDesc {
 }
 impl Printable for ArgsDesc {
 	fn print(&self, out: &mut PrintItems) {
-		fn gen_args(children: Vec<Child<Arg>>, multi_line: ConditionResolver) -> PrintItems {
-			let mut out = PrintItems::new();
+		fn gen_args<'a>(
+			arena: &'a Arena,
+			children: Vec<Child<Arg>>,
+			multi_line: ConditionResolver<'a>,
+		) -> PrintItems<'a> {
+			let mut out = PrintItems::new(arena);
 
 			let mut args = children.into_iter().peekable();
 			while let Some(ele) = args.next() {
@@ -385,9 +392,11 @@ impl Printable for ArgsDesc {
 
 		let start = LineNumber::new("args start line");
 		let end = LineNumber::new("args end line");
-		let multi_line = Rc::new(move |condition_context: &mut ConditionResolverContext| {
-			is_multiple_lines(condition_context, start, end)
-		});
+		let arena = out.arena();
+		let multi_line =
+			arena.alloc_resolver(move |condition_context: &mut ConditionResolverContext| {
+				is_multiple_lines(condition_context, start, end)
+			});
 
 		let (children, end_comments) = children_between::<Arg>(
 			self.syntax().clone(),
@@ -396,11 +405,11 @@ impl Printable for ArgsDesc {
 			None,
 		);
 
-		let args_items = new_line_group(gen_args(children, multi_line.clone())).into_rc_path();
-		let args_indented = with_indent(pi!(@i; nl items(args_items.into())));
+		let args_items = new_line_group(gen_args(arena, children, multi_line)).into_rc_path();
+		let args_indented = with_indent(pi!(@i arena; nl items(args_items)));
 
 		p!(out, str("(") info(start));
-		p!(out, if_else("args body", multi_line, items(args_indented) nl)(items(args_items.into())));
+		p!(out, if_else("args body", multi_line, items(args_indented) nl)(items(args_items)));
 		if end_comments.should_start_with_newline {
 			p!(out, nl);
 		}
@@ -450,13 +459,14 @@ impl Printable for ObjBody {
 	fn print(&self, out: &mut PrintItems) {
 		match self {
 			Self::ObjBodyComp(l) => {
-				fn gen_obj_comp(
+				fn gen_obj_comp<'a>(
+					arena: &'a Arena,
 					members: Vec<Child<Member>>,
 					member_end_comments: EndingComments,
 					compspecs: Vec<Child<CompSpec>>,
-					multi_line: ConditionResolver,
-				) -> PrintItems {
-					let mut out = PrintItems::new();
+					multi_line: ConditionResolver<'a>,
+				) -> PrintItems<'a> {
+					let mut out = PrintItems::new(arena);
 					for mem in members {
 						if mem.should_start_with_newline {
 							p!(out, nl);
@@ -522,36 +532,38 @@ impl Printable for ObjBody {
 					|| end_comments.should_start_with_newline
 					|| comp_end_comments.should_start_with_newline;
 
+				let arena = out.arena();
 				let start = LineNumber::new("obj comp start line");
 				let end = LineNumber::new("obj comp end line");
 				let multi_line: ConditionResolver = if source_is_multiline {
 					true_resolver()
 				} else {
-					Rc::new(move |ctx: &mut ConditionResolverContext| {
+					arena.alloc_resolver(move |ctx: &mut ConditionResolverContext| {
 						is_multiple_lines(ctx, start, end)
 					})
 				};
 
 				let body = new_line_group(gen_obj_comp(
+					arena,
 					children,
 					end_comments,
 					compspecs,
-					multi_line.clone(),
-				))
-				.into_rc_path();
+					multi_line,
+				));
 
-				let body = with_indent_eoi(multi_line, body.into(), comp_end_comments);
+				let body = with_indent_eoi(multi_line, body, comp_end_comments);
 
 				p!(out, str("{") info(start));
 				p!(out, items(body));
 				p!(out, str("}") info(end));
 			}
 			Self::ObjBodyMemberList(l) => {
-				fn gen_members(
+				fn gen_members<'a>(
+					arena: &'a Arena,
 					children: Vec<Child<Member>>,
-					multi_line: ConditionResolver,
-				) -> PrintItems {
-					let mut out = PrintItems::new();
+					multi_line: ConditionResolver<'a>,
+				) -> PrintItems<'a> {
+					let mut out = PrintItems::new(arena);
 					let mut members = children.into_iter().peekable();
 					while let Some(mem) = members.next() {
 						if mem.should_start_with_newline {
@@ -585,20 +597,20 @@ impl Printable for ObjBody {
 				let source_is_multiline = children.iter().any(|c| c.triggers_multiline)
 					|| end_comments.should_start_with_newline;
 
+				let arena = out.arena();
 				let start = LineNumber::new("obj start line");
 				let end = LineNumber::new("obj end line");
 				let multi_line: ConditionResolver = if source_is_multiline {
 					true_resolver()
 				} else {
-					Rc::new(move |ctx: &mut ConditionResolverContext| {
+					arena.alloc_resolver(move |ctx: &mut ConditionResolverContext| {
 						is_multiple_lines(ctx, start, end)
 					})
 				};
 
-				let members_items =
-					new_line_group(gen_members(children, multi_line.clone())).into_rc_path();
+				let members_items = new_line_group(gen_members(arena, children, multi_line));
 
-				let members = with_indent_eoi(multi_line, members_items.into(), end_comments);
+				let members = with_indent_eoi(multi_line, members_items, end_comments);
 
 				p!(out, str("{") info(start));
 				p!(out, items(members));
@@ -763,8 +775,12 @@ impl Printable for Stmt {
 
 impl Printable for ExprArray {
 	fn print(&self, out: &mut PrintItems) {
-		fn gen_elements(children: Vec<Child<Expr>>, multi_line: ConditionResolver) -> PrintItems {
-			let mut out = PrintItems::new();
+		fn gen_elements<'a>(
+			arena: &'a Arena,
+			children: Vec<Child<Expr>>,
+			multi_line: ConditionResolver<'a>,
+		) -> PrintItems<'a> {
+			let mut out = PrintItems::new(arena);
 			let mut els = children.into_iter().peekable();
 			while let Some(el) = els.next() {
 				if el.should_start_with_newline {
@@ -798,17 +814,20 @@ impl Printable for ExprArray {
 		let source_is_multiline =
 			children.iter().any(|c| c.triggers_multiline) || end_comments.should_start_with_newline;
 
+		let arena = out.arena();
 		let start = LineNumber::new("arr start line");
 		let end = LineNumber::new("arr end line");
 		let multi_line: ConditionResolver = if source_is_multiline {
 			true_resolver()
 		} else {
-			Rc::new(move |ctx: &mut ConditionResolverContext| is_multiple_lines(ctx, start, end))
+			arena.alloc_resolver(move |ctx: &mut ConditionResolverContext| {
+				is_multiple_lines(ctx, start, end)
+			})
 		};
 
-		let els_items = new_line_group(gen_elements(children, multi_line.clone())).into_rc_path();
+		let els_items = new_line_group(gen_elements(arena, children, multi_line));
 
-		let els = with_indent_eoi(multi_line, els_items.into(), end_comments);
+		let els = with_indent_eoi(multi_line, els_items, end_comments);
 
 		p!(out, str("[") info(start) items(els) str("]") info(end));
 	}
@@ -952,8 +971,8 @@ pub fn format(input: &str, opts: &FormatOptions) -> Result<String, SnippetBuilde
 		// Recovery needs to be enabled for LSP, though.
 	}
 	Ok(dprint_core::formatting::format(
-		|| {
-			let mut out = PrintItems::new();
+		|arena| {
+			let mut out = PrintItems::new(arena);
 			parsed.print(&mut out);
 			out
 		},
