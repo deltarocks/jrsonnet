@@ -397,6 +397,7 @@
             environment = {
               CPP_JSONNET_FOR_TESTS = inputs.cpp-jsonnet-for-tests;
               GO_JSONNET_FOR_TESTS = inputs.go-jsonnet-for-tests;
+              LIBZ_SYS_STATIC = "1";
             };
           };
           shelly.shells.impls = {
@@ -455,7 +456,7 @@
           '';
       };
       herculesCI =
-        { lib, config, ... }:
+        { ... }:
         {
           ciSystems = [
             "x86_64-linux"

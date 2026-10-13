@@ -26,6 +26,7 @@ workspace = true
 
 [dependencies]
 jrsonnet-evaluator.workspace = true
+jrsonnet-gc.workspace = true
 jrsonnet-stdlib.workspace = true
 mimalloc.workspace = true
 rstest.workspace = true

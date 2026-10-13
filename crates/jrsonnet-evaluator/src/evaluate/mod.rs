@@ -1,30 +1,32 @@
-use std::rc::Rc;
+use std::{fmt, sync::Once};
 
-use jrsonnet_gcmodule::{Cc, Trace};
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::{GcCell, IStr, Local, Member, RootClone as _, Scope, Trace, scope};
 use jrsonnet_ir::ImportKind;
 use jrsonnet_types::ValType;
 
 use self::{
 	compspec::{evaluate_arr_comp, evaluate_obj_comp},
-	destructure::evaluate_locals_unbound,
-	operator::{evaluate_add_op, evaluate_binary_op},
+	destructure::{UnboundLocals, fill_letrec_binds},
+	operator::{evaluate_add_op, evaluate_binary_op, evaluate_unary_op},
 };
 use crate::{
-	CcObjectAssertion, CcUnbound, Context, Error, MaybeUnbound, ObjValue, ObjValueBuilder,
-	ObjectAssertion, Result, ResultExt as _, StaticShapeOopObject, SupThis, Unbound, Val,
+	Context, Error, HeapContext, LocalObj, LocalObjBuilder, LocalVal, MaybeUnbound,
+	ObjectAssertion, ObjectCore, Result, ResultExt as _, StaticShapeOopObject, SupThis, Unbound,
 	analyze::{
-		ClosureShape, LArgsDesc, LAssertStmt, LExpr, LFieldMember, LFieldName, LFunction,
-		LIndexPart, LObjAsserts, LObjBody, LObjMembers, LObjStaticMembers, LSlot,
+		ClosureShape, LArgsDesc, LAssertStmt, LExpr, LFieldMember, LFieldName, LIndexPart,
+		LLocalExpr, LObjAsserts, LObjBody, LObjMembers, LObjStaticMembers, LSlot,
 	},
-	arr::ArrValue,
+	arr::LocalArr,
 	bail,
-	error::{ErrorKind::*, suggest_object_fields},
-	evaluate::{destructure::fill_letrec_binds, operator::evaluate_unary_op},
-	function::{CallLocation, FuncDesc, FuncVal, prepared::PreparedFuncVal},
+	error::{ErrorBox, ErrorKind::*, suggest_object_fields},
+	function::{
+		CallLocation, LocalFunc, evaluate_method,
+		prepared::{PreparedCall, PreparedFuncVal},
+	},
 	in_frame,
+	lir::{Code, ExprId, HeapLir, Lir},
 	typed::{BoundedUsize, FromUntyped as _},
-	val::{CachedUnbound, Thunk},
+	val::{HeapVal, StrValue, Thunk, ThunkValue},
 	with_state,
 };
 
@@ -48,10 +50,25 @@ const STACK_PER_RECURSION: usize = 1024 * 1024;
 /// Should not be sprinkled around carelessly, as it causes a little bit of overhead.
 #[inline]
 pub fn ensure_sufficient_stack<R>(f: impl FnOnce() -> R) -> R {
-	stacker::maybe_grow(RED_ZONE, STACK_PER_RECURSION, f)
+	if stacker::remaining_stack().is_some_and(|r| r >= RED_ZONE) {
+		f()
+	} else {
+		grow_stack(f)
+	}
 }
 
-pub fn evaluate_trivial(expr: &LExpr) -> Option<Val> {
+#[cold]
+#[inline(never)]
+fn grow_stack<R>(f: impl FnOnce() -> R) -> R {
+	static CONFIGURE: Once = Once::new();
+	CONFIGURE.call_once(|| {
+		stacker::set_huge_pages(true);
+		stacker::set_cached_stacks(2);
+	});
+	stacker::grow(STACK_PER_RECURSION, f)
+}
+
+pub fn evaluate_trivial<'s>(expr: &LExpr) -> Option<LocalVal<'s>> {
 	if let LExpr::Trivial(tv) = expr {
 		Some(tv.clone().into())
 	} else {
@@ -59,47 +76,123 @@ pub fn evaluate_trivial(expr: &LExpr) -> Option<Val> {
 	}
 }
 
-pub fn evaluate_method(ctx: Context, name: IStr, func: &Rc<LFunction>) -> Val {
-	Val::Func(FuncVal::Normal(Cc::new(FuncDesc {
-		name,
-		body_captures: ctx.pack_captures_sup_this(&func.body_shape),
-		func: func.clone(),
-	})))
-}
-
-pub fn evaluate_field_name(ctx: Context, field_name: &LFieldName) -> Result<Option<IStr>> {
-	Ok(match field_name {
+pub fn evaluate_field_name<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	field_name: Lir<'s, LFieldName>,
+) -> Result<Option<IStr>> {
+	Ok(match field_name.get() {
 		LFieldName::Fixed(n) => Some(n.clone()),
 		LFieldName::Dyn(expr) => in_frame(
 			// TODO: Spanned<LFieldName>
 			CallLocation::native(),
 			|| "evaluating field name".to_string(),
 			|| {
-				let v = evaluate(ctx.clone(), expr)?;
-				Ok(if matches!(v, Val::Null) {
+				let v = evaluate(s, ctx, field_name.expr(*expr))?;
+				Ok(if matches!(v, LocalVal::Null) {
 					None
 				} else {
-					Some(IStr::from_untyped(v)?)
+					Some(IStr::from_untyped(s, v)?)
 				})
 			},
 		)?,
 	})
 }
 
-pub fn evaluate_thunk(ctx: Context, expr: Rc<LExpr>, tailstrict: bool) -> Result<Thunk<Val>> {
-	match &*expr {
-		LExpr::Slot(LSlot::Local(i)) => return Ok(ctx.local(*i)),
-		LExpr::Slot(LSlot::Capture(i)) => return Ok(ctx.capture(*i)),
-		_ => {
-			if let Some(v) = evaluate_trivial(&expr) {
+#[derive(Trace)]
+#[gc(drop = deferred, leaves(ExprId), rooted_names(HeapVal = LocalVal))]
+enum ExprThunkState {
+	Waiting {
+		ctx: HeapContext,
+		code: Member<Code>,
+		id: ExprId,
+	},
+	Pending,
+	Computed(HeapVal),
+	Errored(Member<ErrorBox>),
+}
+
+#[derive(Trace)]
+#[gc(drop = deferred, no_root)]
+struct ExprThunk {
+	state: GcCell<ExprThunkState>,
+}
+
+impl fmt::Debug for ExprThunk {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("ExprThunk")
+	}
+}
+
+impl ThunkValue for ExprThunk {
+	fn get<'s>(&self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		if matches!(&*self.state.borrow(), ExprThunkState::Waiting { .. }) {
+			self.force(s);
+		}
+		match &*self.state.borrow() {
+			ExprThunkState::Computed(v) => Ok(v.root(s)),
+			ExprThunkState::Errored(e) => Err(e.get(s).0.clone()),
+			ExprThunkState::Pending => Err(InfiniteRecursionDetected.into()),
+			ExprThunkState::Waiting { .. } => unreachable!(),
+		}
+	}
+}
+
+impl ExprThunk {
+	fn force(&self, s: &mut Scope<'_>) {
+		scope!(let c, s);
+		let ExprThunkStateRooted::Waiting { ctx, code, id } =
+			self.state.replace(c, ExprThunkStateRooted::Pending)
+		else {
+			unreachable!();
+		};
+		let state = match evaluate(c, ctx, Lir::new(code, id)) {
+			Ok(v) => ExprThunkStateRooted::Computed(v),
+			Err(e) => ExprThunkStateRooted::Errored(c.alloc(ErrorBox(e))),
+		};
+		self.state.set(state);
+	}
+}
+
+pub(crate) fn expr_thunk<'s, T: ?Sized>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	at: Lir<'s, T>,
+	id: ExprId,
+) -> Thunk<'s> {
+	Thunk::lazy(
+		s,
+		ExprThunkRooted {
+			state: ExprThunkStateRooted::Waiting {
+				ctx,
+				code: at.code_local(),
+				id,
+			},
+		},
+	)
+}
+
+pub fn evaluate_thunk<'s, T: ?Sized>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	at: Lir<'s, T>,
+	id: ExprId,
+	tailstrict: bool,
+) -> Result<Thunk<'s>> {
+	let expr = at.expr(id);
+	match expr.get() {
+		LExpr::Slot(LSlot::Local(i)) => return Ok(ctx.local(s, *i)),
+		LExpr::Slot(LSlot::Capture(i)) => return Ok(ctx.capture(s, *i)),
+		e => {
+			if let Some(v) = evaluate_trivial(e) {
 				return Ok(Thunk::evaluated(v));
 			}
 		}
 	}
 	Ok(if tailstrict {
-		Thunk::evaluated(evaluate(ctx, &expr)?)
+		Thunk::evaluated(evaluate(s, ctx, expr)?)
 	} else {
-		Thunk!(move || { evaluate(ctx, &expr) })
+		expr_thunk(s, ctx, at, id)
 	})
 }
 
@@ -112,39 +205,28 @@ mod names {
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn evaluate(mut ctx: Context, mut expr: &LExpr) -> Result<Val> {
+pub fn evaluate<'s>(
+	s: &mut Scope<'s>,
+	mut ctx: Context<'s>,
+	mut expr: Lir<'s>,
+) -> Result<LocalVal<'s>> {
 	loop {
-		return Ok(match expr {
+		return Ok(match expr.get() {
 			LExpr::Trivial(tv) => tv.clone().into(),
-			LExpr::Slot(slot) => ctx.slot(*slot).evaluate()?,
+			LExpr::Slot(slot) => ctx.slot_value(s, *slot)?,
 			LExpr::BadLocal(name) => panic!("unresolvable reference: {name}"),
-			LExpr::ArrConst(rc) => Val::Arr(ArrValue::new(rc.clone())),
-			LExpr::Arr { shape, items } => {
-				let inner = Context::enter_using(&ctx, shape);
-				'eager: {
-					let mut out: Vec<Val> = Vec::with_capacity(items.len());
-					for item in items.iter() {
-						let Ok(r) = evaluate(inner.clone(), item) else {
-							break 'eager;
-						};
-						out.push(r);
-					}
-					return Ok(Val::Arr(ArrValue::new(out)));
-				}
-				Val::Arr(ArrValue::expr(inner, items.clone()))
-			}
+			LExpr::ArrConst(..) => evaluate_arr_const(s, expr),
+			LExpr::Arr { .. } => evaluate_arr(s, ctx, expr),
 			LExpr::UnaryOp(op, value) => {
-				let value = evaluate(ctx, value)?;
+				let value = evaluate(s, ctx, expr.expr(*value))?;
 				evaluate_unary_op(*op, &value)?
 			}
-			LExpr::BinaryOp { lhs, op, rhs } => evaluate_binary_op(ctx, lhs, *op, rhs)?,
+			LExpr::BinaryOp { lhs, op, rhs } => {
+				evaluate_binary_op(s, ctx, expr.expr(*lhs), *op, expr.expr(*rhs))?
+			}
 			LExpr::LocalExpr(l) => {
-				ctx = ctx
-					.pack_captures_sup_this(&l.frame_shape)
-					.enter(|fill, ctx| {
-						fill_letrec_binds(fill, ctx, &l.binds);
-					});
-				expr = &l.body;
+				ctx = enter_local(s, ctx, expr.project(&**l));
+				expr = expr.expr(l.body);
 				continue;
 			}
 			LExpr::IfElse {
@@ -152,8 +234,8 @@ pub fn evaluate(mut ctx: Context, mut expr: &LExpr) -> Result<Val> {
 				cond_then,
 				cond_else,
 			} => {
-				let cond_val = evaluate(ctx.clone(), cond)?;
-				let Val::Bool(b) = cond_val else {
+				let cond_val = evaluate(s, ctx, expr.expr(*cond))?;
+				let LocalVal::Bool(b) = cond_val else {
 					bail!(TypeMismatch(
 						"if condition",
 						vec![ValType::Bool],
@@ -161,254 +243,283 @@ pub fn evaluate(mut ctx: Context, mut expr: &LExpr) -> Result<Val> {
 					))
 				};
 				if b {
-					expr = cond_then;
+					expr = expr.expr(*cond_then);
 					continue;
 				} else if let Some(e) = cond_else {
-					expr = e;
+					expr = expr.expr(*e);
 					continue;
 				}
-				Val::Null
+				LocalVal::Null
 			}
-			LExpr::Error(s, e) => in_frame(
-				CallLocation::new(s),
-				|| "error statement".to_owned(),
-				|| bail!(RuntimeError(evaluate(ctx, e)?.to_string()?,)),
-			)?,
+			LExpr::Error(..) => evaluate_error(s, ctx, expr)?,
 			LExpr::AssertExpr { assert, rest } => {
-				evaluate_assert(ctx.clone(), assert)?;
-				expr = rest;
+				evaluate_assert(s, ctx, expr.project(assert))?;
+				expr = expr.expr(*rest);
 				continue;
 			}
 
 			LExpr::Function(func) => evaluate_method(
+				s,
 				ctx,
 				func.name.clone().unwrap_or_else(names::anonymous),
-				func,
+				expr.project(&**func),
 			),
-			LExpr::IdentityFunction => Val::Func(FuncVal::identity()),
+			LExpr::IdentityFunction => LocalVal::Func(LocalFunc::identity()),
 			LExpr::Apply {
 				applicable,
 				args,
 				tailstrict,
 			} => evaluate_apply(
+				s,
 				ctx,
-				applicable,
-				args,
+				expr.expr(*applicable),
+				expr.project(&args.value),
 				CallLocation::new(&args.span),
 				*tailstrict,
 			)?,
-			LExpr::Index { indexable, parts } => evaluate_index(ctx, indexable, parts)?,
-			LExpr::Obj(body) => evaluate_obj_body(None, ctx, body)?,
+			LExpr::Index { indexable, parts } => evaluate_index(
+				s,
+				ctx,
+				expr.expr(*indexable),
+				expr.project(parts.as_slice()),
+			)?,
+			LExpr::Obj(body) => evaluate_obj_body(s, None, ctx, expr.project(body))?,
 			LExpr::ObjExtend(lhs, body) => {
-				let lhs_val = evaluate(ctx.clone(), lhs)?;
-				let Val::Obj(lhs_obj) = lhs_val else {
-					return evaluate_add_op(&lhs_val, &evaluate_obj_body(None, ctx, body)?);
+				let lhs_val = evaluate(s, ctx, expr.expr(*lhs))?;
+				let LocalVal::Obj(lhs_obj) = lhs_val else {
+					let rhs = evaluate_obj_body(s, None, ctx, expr.project(body))?;
+					return evaluate_add_op(s, &lhs_val, &rhs);
 				};
-				evaluate_obj_body(Some(lhs_obj), ctx, body)?
+				evaluate_obj_body(s, Some(lhs_obj), ctx, expr.project(body))?
 			}
-			LExpr::ArrComp(comp) => evaluate_arr_comp(ctx, comp)?,
-			LExpr::Slice(slice) => {
-				let val = evaluate(ctx.clone(), &slice.value)?;
-				let indexable = val.into_indexable()?;
-				let start = slice
-					.start
-					.as_ref()
-					.map(|e| evaluate(ctx.clone(), e))
-					.transpose()?
-					.map(|v| -> Result<i32> {
-						i32::from_untyped(v).description("slice start value")
-					})
-					.transpose()?;
-				let end = slice
-					.end
-					.as_ref()
-					.map(|e| evaluate(ctx.clone(), e))
-					.transpose()?
-					.map(|v| -> Result<i32> { i32::from_untyped(v).description("slice end value") })
-					.transpose()?;
-				let step = slice
-					.step
-					.as_ref()
-					.map(|e| evaluate(ctx, e))
-					.transpose()?
-					.map(|v| -> Result<BoundedUsize<1, { i32::MAX as usize }>> {
-						BoundedUsize::from_untyped(v).description("slice step value")
-					})
-					.transpose()?;
-				Val::from(indexable.slice32(start, end, step)?)
-			}
-			LExpr::Super => Val::Obj(ctx.try_sup_this()?.standalone_super().ok_or(NoSuperFound)?),
-			LExpr::Import {
-				kind,
-				kind_span,
-				path,
-			} => with_state(|state| {
-				let resolved = state.resolve_from(kind_span.0.source_path(), &path.clone())?;
-				Ok::<_, Error>(match kind.value {
-					ImportKind::Normal => in_frame(
-						CallLocation::new(&kind.span),
-						|| "import".to_string(),
-						|| state.import_resolved(resolved),
-					)?,
-					ImportKind::Str => Val::string(state.import_resolved_str(resolved)?),
-					ImportKind::Bin => Val::arr(state.import_resolved_bin(resolved)?),
-				})
-			})?,
+			LExpr::ArrComp(comp) => evaluate_arr_comp(s, ctx, expr.project(&**comp))?,
+			LExpr::Slice(..) => evaluate_slice(s, ctx, expr)?,
+			LExpr::Super => LocalVal::Obj(
+				ctx.try_sup_this(s)?
+					.standalone_super(s)
+					.ok_or(NoSuperFound)?,
+			),
+			LExpr::Import { .. } => evaluate_import(s, expr)?,
 		});
 	}
 }
 
-fn evaluate_apply(
-	ctx: Context,
-	applicable: &LExpr,
-	args: &LArgsDesc,
+#[inline(never)]
+fn enter_local<'s>(s: &mut Scope<'s>, ctx: Context<'s>, l: Lir<'s, LLocalExpr>) -> Context<'s> {
+	ctx.enter_frame(s, &l.frame_shape, |s, fill, ctx| {
+		fill_letrec_binds(s, fill, ctx, l.project(l.get().binds.as_slice()));
+	})
+}
+
+#[inline(never)]
+fn evaluate_arr_const<'s>(s: &mut Scope<'s>, expr: Lir<'s>) -> LocalVal<'s> {
+	let LExpr::ArrConst(items) = expr.get() else {
+		unreachable!()
+	};
+	LocalVal::Arr(LocalArr::new(s, expr.project(items.as_slice())))
+}
+
+#[inline(never)]
+fn evaluate_arr<'s>(s: &mut Scope<'s>, ctx: Context<'s>, expr: Lir<'s>) -> LocalVal<'s> {
+	let LExpr::Arr { shape, items } = expr.get() else {
+		unreachable!()
+	};
+	let inner = ctx.enter_using(s, shape);
+	'eager: {
+		let mut out: Vec<LocalVal<'s>> = Vec::with_capacity(items.len());
+		for item in items {
+			let Ok(r) = evaluate(s, inner, expr.expr(*item)) else {
+				break 'eager;
+			};
+			out.push(r);
+		}
+		return LocalVal::Arr(LocalArr::eager(s, out));
+	}
+	LocalVal::Arr(LocalArr::expr(s, inner, expr.project(&**items)))
+}
+
+#[inline(never)]
+fn evaluate_error<'s>(s: &mut Scope<'s>, ctx: Context<'s>, expr: Lir<'s>) -> Result<LocalVal<'s>> {
+	let LExpr::Error(span, e) = expr.get() else {
+		unreachable!()
+	};
+	in_frame(
+		CallLocation::new(span),
+		|| "error statement".to_owned(),
+		|| bail!(RuntimeError(evaluate(s, ctx, expr.expr(*e))?.to_string(s)?,)),
+	)
+}
+
+#[inline(never)]
+fn evaluate_slice<'s>(s: &mut Scope<'s>, ctx: Context<'s>, expr: Lir<'s>) -> Result<LocalVal<'s>> {
+	let LExpr::Slice(slice) = expr.get() else {
+		unreachable!()
+	};
+	let val = evaluate(s, ctx, expr.expr(slice.value))?;
+	let indexable = val.into_indexable()?;
+	let start = slice
+		.start
+		.map(|e| evaluate(s, ctx, expr.expr(e)))
+		.transpose()?
+		.map(|v| -> Result<i32> { i32::from_untyped(s, v).description("slice start value") })
+		.transpose()?;
+	let end = slice
+		.end
+		.map(|e| evaluate(s, ctx, expr.expr(e)))
+		.transpose()?
+		.map(|v| -> Result<i32> { i32::from_untyped(s, v).description("slice end value") })
+		.transpose()?;
+	let step = slice
+		.step
+		.map(|e| evaluate(s, ctx, expr.expr(e)))
+		.transpose()?
+		.map(|v| -> Result<BoundedUsize<1, { i32::MAX as usize }>> {
+			BoundedUsize::from_untyped(s, v).description("slice step value")
+		})
+		.transpose()?;
+	Ok(LocalVal::from(indexable.slice32(s, start, end, step)?))
+}
+
+#[inline(never)]
+fn evaluate_import<'s>(s: &mut Scope<'s>, expr: Lir<'s>) -> Result<LocalVal<'s>> {
+	let LExpr::Import { kind, path, .. } = expr.get() else {
+		unreachable!()
+	};
+	with_state(|state| {
+		let resolved = state.resolve_from(expr.source().source_path(), &path.clone())?;
+		Ok::<_, Error>(match kind.value {
+			ImportKind::Normal => in_frame(
+				CallLocation::new(&kind.span),
+				|| "import".to_string(),
+				|| state.import_resolved_in(s, resolved),
+			)?,
+			ImportKind::Str => LocalVal::string(state.import_resolved_str(resolved)?),
+			ImportKind::Bin => {
+				LocalVal::Arr(LocalArr::new(s, state.import_resolved_bin(resolved)?))
+			}
+		})
+	})
+}
+
+fn evaluate_apply<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	applicable: Lir<'s>,
+	args: Lir<'s, LArgsDesc>,
 	loc: CallLocation<'_>,
 	tailstrict: bool,
-) -> Result<Val> {
-	let func_val = evaluate(ctx.clone(), applicable)?;
-	let Val::Func(func) = func_val else {
+) -> Result<LocalVal<'s>> {
+	let func_val = evaluate(s, ctx, applicable)?;
+	let LocalVal::Func(func) = func_val else {
 		bail!(OnlyFunctionsCanBeCalledGot(func_val.value_type()))
 	};
 
 	if func.is_identity() && args.names.is_empty() && args.unnamed.len() == 1 {
-		return evaluate_thunk(ctx, args.unnamed[0].clone(), tailstrict)?.evaluate();
+		return evaluate_thunk(s, ctx, args, args.unnamed[0], tailstrict)?.evaluate(s);
 	}
-
-	let name = func.name();
 
 	if args.names.is_empty() && args.unnamed.len() == 1 && func.params().len() == 1 {
-		use crate::function::prepared::PreparedCall;
-		let prepared_inline = PreparedCall::empty();
-		let arg = evaluate_thunk(ctx, args.unnamed[0].clone(), tailstrict)?;
-		let arg_slice = std::slice::from_ref(&arg);
-		return in_frame(
-			loc,
-			|| format!("function <{name}> call"),
-			|| {
-				func.evaluate_prepared(
-					&prepared_inline,
-					CallLocation::native(),
-					arg_slice,
-					&[],
-					tailstrict,
-				)
-			},
-		);
+		let arg = evaluate_thunk(s, ctx, args, args.unnamed[0], tailstrict)?;
+		return evaluate_call(s, func, loc, std::slice::from_ref(&arg));
 	}
 
+	evaluate_apply_args(s, ctx, func, args, loc, tailstrict)
+}
+
+#[inline(never)]
+fn evaluate_apply_args<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	func: LocalFunc<'s>,
+	args: Lir<'s, LArgsDesc>,
+	loc: CallLocation<'_>,
+	tailstrict: bool,
+) -> Result<LocalVal<'s>> {
 	let unnamed = args
 		.unnamed
 		.iter()
-		.cloned()
-		.map(|e| evaluate_thunk(ctx.clone(), e, tailstrict))
+		.map(|e| evaluate_thunk(s, ctx, args, *e, tailstrict))
 		.collect::<Result<Vec<_>>>()?;
 
 	// Fast path: positional-only multi-arg call fully covering the
 	// params, no defaults.
 	if args.names.is_empty() && unnamed.len() == func.params().len() {
-		use crate::function::prepared::PreparedCall;
-		let prepared_inline = PreparedCall::empty();
-		return in_frame(
-			loc,
-			|| format!("function <{name}> call"),
-			|| {
-				func.evaluate_prepared(
-					&prepared_inline,
-					CallLocation::native(),
-					&unnamed,
-					&[],
-					tailstrict,
-				)
-			},
-		);
+		return evaluate_call(s, func, loc, &unnamed);
 	}
 
 	let named = args
 		.values
 		.iter()
-		.cloned()
-		.map(|e| evaluate_thunk(ctx.clone(), e, tailstrict))
+		.map(|e| evaluate_thunk(s, ctx, args, *e, tailstrict))
 		.collect::<Result<Vec<_>>>()?;
 	let prepare = PreparedFuncVal::new(func, unnamed.len(), &args.names)
-		.with_description_src(loc, || format!("function <{name}> preparation"))?;
+		.with_description_src(loc, || format!("function <{}> preparation", func.name()))?;
 	in_frame(
 		loc,
-		|| format!("function <{name}> call"),
-		|| prepare.call(CallLocation::native(), &unnamed, &named),
+		|| format!("function <{}> call", func.name()),
+		|| prepare.call(s, CallLocation::native(), &unnamed, &named),
+	)
+}
+
+#[inline(never)]
+fn evaluate_call<'s>(
+	s: &mut Scope<'s>,
+	func: LocalFunc<'s>,
+	loc: CallLocation<'_>,
+	unnamed: &[Thunk<'s>],
+) -> Result<LocalVal<'s>> {
+	in_frame(
+		loc,
+		|| format!("function <{}> call", func.name()),
+		|| {
+			func.evaluate_prepared(
+				s,
+				PreparedCall::EMPTY,
+				CallLocation::native(),
+				unnamed,
+				&[],
+				false,
+			)
+		},
 	)
 }
 
 #[allow(clippy::too_many_lines)]
-fn evaluate_index(ctx: Context, indexable: &LExpr, parts: &[LIndexPart]) -> Result<Val> {
-	let mut parts = parts.iter();
-	let mut indexable = if matches!(indexable, LExpr::Super) {
-		let part = parts.next().expect("at least part should exist");
-		// sup_this existence check might also be skipped here for null-coalesce...
-		// But I believe this might cause errors.
-		let sup_this = ctx.try_sup_this()?;
-
-		if !sup_this.has_super() {
-			#[cfg(feature = "exp-null-coaelse")]
-			if part.null_coaelse {
-				return Ok(Val::Null);
-			}
-			bail!(NoSuperFound);
-		}
-		let name = evaluate(ctx.clone(), &part.value)?;
-
-		let Val::Str(name) = name else {
-			bail!(ValueIndexMustBeTypeGot(
-				ValType::Obj,
-				ValType::Str,
-				name.value_type(),
-			))
-		};
-
-		let name = name.into_flat();
-		match sup_this
-			.get_super(name.clone())
-			.with_description_src(&part.span, || format!("super field <{name}> access"))?
-		{
+fn evaluate_index<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	indexable: Lir<'s>,
+	parts: Lir<'s, [LIndexPart]>,
+) -> Result<LocalVal<'s>> {
+	let mut iter = parts.get().iter();
+	let mut indexable = if matches!(indexable.get(), LExpr::Super) {
+		let part = iter.next().expect("at least part should exist");
+		match evaluate_super_index(s, ctx, parts.project(part))? {
 			Some(v) => v,
-			#[cfg(feature = "exp-null-coaelse")]
-			None if part.null_coaelse => return Ok(Val::Null),
-			None => {
-				let suggestions = suggest_object_fields(
-					&sup_this.standalone_super().expect("super exists"),
-					name.clone(),
-				);
-				bail!(NoSuchField(name, suggestions))
-			}
+			None => return Ok(LocalVal::Null),
 		}
 	} else {
-		evaluate(ctx.clone(), indexable)?
+		evaluate(s, ctx, indexable)?
 	};
 
-	for part in parts {
-		let ctx = ctx.clone();
+	for part in iter {
 		let loc = CallLocation::new(&part.span);
 		let value = indexable;
-		let key_val = evaluate(ctx, &part.value)?;
+		let key_val = evaluate(s, ctx, parts.expr(part.value))?;
 		indexable = match (&value, &key_val) {
-			(Val::Obj(obj), Val::Str(key)) => {
+			(LocalVal::Obj(obj), LocalVal::Str(key)) => {
 				let key = key.clone().into_flat();
 				match obj
-					.get(key.clone())
+					.get(s, key.clone())
 					.with_description_src(loc, || format!("field <{key}> access"))?
 				{
 					Some(v) => v,
 					#[cfg(feature = "exp-null-coaelse")]
-					None if part.null_coaelse => return Ok(Val::Null),
-					None => {
-						return Err(Error::from(NoSuchField(
-							key.clone(),
-							suggest_object_fields(obj, key.clone()),
-						)))
-						.with_description_src(loc, || format!("field <{key}> access"));
-					}
+					None if part.null_coaelse => return Ok(LocalVal::Null),
+					None => return no_such_field(s, *obj, key, loc),
 				}
 			}
-			(Val::Arr(arr), Val::Num(idx)) => {
+			(LocalVal::Arr(arr), LocalVal::Num(idx)) => {
 				let n = idx.get();
 				if n.fract() > f64::EPSILON {
 					bail!(FractionalIndex)
@@ -423,35 +534,13 @@ fn evaluate_index(ctx: Context, indexable: &LExpr, parts: &[LIndexPart]) -> Resu
 					reason = "n is checked range"
 				)]
 				let i = n as u32;
-				arr.get32(i)
+				arr.get32(s, i)
 					.with_description_src(loc, || format!("element <{i}> access"))?
 					.ok_or_else(|| ArrayBoundsError(n, len))?
 			}
-			(Val::Str(s), Val::Num(idx)) => {
-				let n = idx.get();
-				if n.fract() > f64::EPSILON {
-					bail!(FractionalIndex)
-				}
-				#[expect(
-					clippy::cast_possible_truncation,
-					clippy::cast_sign_loss,
-					reason = "n is checked positive, overflow will truncate as expected"
-				)]
-				let i = n as usize;
-				let flat = s.clone().into_flat();
-				#[allow(clippy::cast_possible_truncation, reason = "string is max 4g")]
-				if n >= 0.0
-					&& n <= f64::from(u32::MAX)
-					&& let Some(char) = flat.chars().nth(i)
-				{
-					Val::string(char)
-				} else {
-					let len = flat.chars().count();
-					bail!(StringBoundsError(n, len as u32))
-				}
-			}
+			(LocalVal::Str(str), LocalVal::Num(idx)) => index_str(str, idx.get())?,
 			#[cfg(feature = "exp-null-coaelse")]
-			(Val::Null, _) if part.null_coaelse => return Ok(Val::Null),
+			(LocalVal::Null, _) if part.null_coaelse => return Ok(LocalVal::Null),
 			_ => bail!(ValueIndexMustBeTypeGot(
 				value.value_type(),
 				ValType::Str,
@@ -462,167 +551,262 @@ fn evaluate_index(ctx: Context, indexable: &LExpr, parts: &[LIndexPart]) -> Resu
 	Ok(indexable)
 }
 
-fn evaluate_obj_body(super_obj: Option<ObjValue>, ctx: Context, body: &LObjBody) -> Result<Val> {
-	match body {
-		LObjBody::MemberList(members) => evaluate_obj_members(super_obj, ctx, members),
-		LObjBody::StaticMembers(members) => {
-			Ok(evaluate_static_obj_members(super_obj, ctx, members))
+#[inline(never)]
+fn evaluate_super_index<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	part: Lir<'s, LIndexPart>,
+) -> Result<Option<LocalVal<'s>>> {
+	// sup_this existence check might also be skipped here for null-coalesce...
+	// But I believe this might cause errors.
+	let sup_this = ctx.try_sup_this(s)?;
+
+	if !sup_this.has_super() {
+		#[cfg(feature = "exp-null-coaelse")]
+		if part.null_coaelse {
+			return Ok(None);
 		}
-		LObjBody::ObjComp(comp) => evaluate_obj_comp(super_obj, ctx, comp),
+		bail!(NoSuperFound);
+	}
+	let name = evaluate(s, ctx, part.expr(part.value))?;
+
+	let LocalVal::Str(name) = name else {
+		bail!(ValueIndexMustBeTypeGot(
+			ValType::Obj,
+			ValType::Str,
+			name.value_type(),
+		))
+	};
+
+	let name = name.into_flat();
+	match sup_this
+		.get_super(s, name.clone())
+		.with_description_src(CallLocation::new(&part.get().span), || {
+			format!("super field <{name}> access")
+		})? {
+		Some(v) => Ok(Some(v)),
+		#[cfg(feature = "exp-null-coaelse")]
+		None if part.null_coaelse => Ok(None),
+		None => {
+			let sup = sup_this.standalone_super(s).expect("super exists");
+			let suggestions = suggest_object_fields(s, sup, name.clone());
+			bail!(NoSuchField(name, suggestions))
+		}
 	}
 }
 
-pub fn evaluate_field_member_unbound<B: Unbound<Bound = Context> + Clone>(
-	builder: &mut ObjValueBuilder,
-	ctx: Context,
-	uctx: B,
-	field: &LFieldMember,
-) -> Result<()> {
-	#[derive(Trace)]
-	struct UnboundValue<B: Trace> {
-		uctx: B,
-		value: Rc<(ClosureShape, LExpr)>,
-		name: IStr,
-	}
-	impl<B: Unbound<Bound = Context>> Unbound for UnboundValue<B> {
-		type Bound = Val;
-		fn bind(&self, sup_this: SupThis) -> Result<Val> {
-			let a_ctx = self.uctx.bind(sup_this)?;
-			let b_ctx = Context::enter_using(&a_ctx, &self.value.0);
-			evaluate(b_ctx, &self.value.1)
-		}
-	}
+#[cold]
+#[inline(never)]
+fn no_such_field<'s>(
+	s: &Scope<'s>,
+	obj: LocalObj<'s>,
+	key: IStr,
+	loc: CallLocation<'_>,
+) -> Result<LocalVal<'s>> {
+	Err(Error::from(NoSuchField(
+		key.clone(),
+		suggest_object_fields(s, obj, key.clone()),
+	)))
+	.with_description_src(loc, || format!("field <{key}> access"))
+}
 
+#[inline(never)]
+fn index_str<'s>(str: &StrValue<'s>, n: f64) -> Result<LocalVal<'s>> {
+	if n.fract() > f64::EPSILON {
+		bail!(FractionalIndex)
+	}
+	#[expect(
+		clippy::cast_possible_truncation,
+		clippy::cast_sign_loss,
+		reason = "n is checked positive, overflow will truncate as expected"
+	)]
+	let i = n as usize;
+	let flat = str.clone().into_flat();
+	#[allow(clippy::cast_possible_truncation, reason = "string is max 4g")]
+	if n >= 0.0
+		&& n <= f64::from(u32::MAX)
+		&& let Some(char) = flat.chars().nth(i)
+	{
+		Ok(LocalVal::string(char))
+	} else {
+		let len = flat.chars().count();
+		bail!(StringBoundsError(n, len as u32))
+	}
+}
+
+#[inline(never)]
+fn evaluate_obj_body<'s>(
+	s: &mut Scope<'s>,
+	super_obj: Option<LocalObj<'s>>,
+	ctx: Context<'s>,
+	body: Lir<'s, LObjBody>,
+) -> Result<LocalVal<'s>> {
+	match body.get() {
+		LObjBody::MemberList(members) => {
+			evaluate_obj_members(s, super_obj, ctx, body.project(members))
+		}
+		LObjBody::StaticMembers(members) => Ok(evaluate_static_obj_members(
+			s,
+			super_obj,
+			ctx,
+			body.project(&**members),
+		)),
+		LObjBody::ObjComp(comp) => evaluate_obj_comp(s, super_obj, ctx, body.project(&**comp)),
+	}
+}
+
+#[derive(Trace, Debug)]
+struct UnboundValue {
+	uctx: Member<UnboundLocals>,
+	value: HeapLir<(ClosureShape, ExprId)>,
+}
+impl Unbound for UnboundValue {
+	fn bind<'s>(&self, s: &mut Scope<'s>, sup_this: SupThis<'s>) -> Result<LocalVal<'s>> {
+		let value = self.value.root(s);
+		let a_ctx = self.uctx.root(s).bind(s, sup_this)?;
+		let b_ctx = a_ctx.enter_using(s, &value.0);
+		evaluate(s, b_ctx, value.expr(value.1))
+	}
+}
+
+pub fn evaluate_field_member_unbound<'s>(
+	s: &mut Scope<'s>,
+	builder: &mut LocalObjBuilder<'s>,
+	ctx: Context<'s>,
+	uctx: Local<'s, UnboundLocals>,
+	field: Lir<'s, LFieldMember>,
+) -> Result<()> {
 	let LFieldMember {
 		name,
 		plus,
 		visibility,
 		value,
-	} = field;
-	let Some(name) = evaluate_field_name(ctx, name)? else {
+	} = field.get();
+	let Some(name) = evaluate_field_name(s, ctx, field.project(name))? else {
 		return Ok(());
 	};
 
-	builder
-		.field(name.clone())
-		.with_add(*plus)
-		.with_visibility(*visibility)
-		.bindable(UnboundValue {
-			uctx,
-			value: value.clone(),
-			name,
-		})
-}
-pub fn evaluate_field_member_static(
-	builder: &mut ObjValueBuilder,
-	field_ctx: Context,
-	value_ctx: Context,
-	field: &LFieldMember,
-) -> Result<()> {
-	let LFieldMember {
-		name,
-		plus,
-		visibility,
-		value,
-	} = field;
-	let Some(name) = evaluate_field_name(field_ctx, name)? else {
-		return Ok(());
-	};
-
-	let env = Context::enter_using(&value_ctx, &value.0);
-	let value = value.clone();
 	builder
 		.field(name)
 		.with_add(*plus)
 		.with_visibility(*visibility)
-		.try_thunk(Thunk!(move || evaluate(env, &value.1)))?;
+		.binding(MaybeUnbound::unbound(
+			s,
+			UnboundValueRooted {
+				uctx,
+				value: field.project(value),
+			},
+		))
+}
+pub fn evaluate_field_member_static<'s>(
+	s: &mut Scope<'s>,
+	builder: &mut LocalObjBuilder<'s>,
+	field_ctx: Context<'s>,
+	value_ctx: Context<'s>,
+	field: Lir<'s, LFieldMember>,
+) -> Result<()> {
+	let LFieldMember {
+		name,
+		plus,
+		visibility,
+		value,
+	} = field.get();
+	let Some(name) = evaluate_field_name(s, field_ctx, field.project(name))? else {
+		return Ok(());
+	};
+
+	let env = value_ctx.enter_using(s, &value.0);
+	builder
+		.field(name)
+		.with_add(*plus)
+		.with_visibility(*visibility)
+		.try_thunk(expr_thunk(s, env, field, value.1))?;
 	Ok(())
 }
 
-fn evaluate_static_obj_members(
-	super_obj: Option<ObjValue>,
-	ctx: Context,
-	members: &LObjStaticMembers,
-) -> Val {
-	#[derive(Trace)]
-	struct UnboundField<B: Trace> {
-		uctx: B,
-		value: Rc<(ClosureShape, LExpr)>,
-		name: IStr,
-	}
-	impl<B: Unbound<Bound = Context>> Unbound for UnboundField<B> {
-		type Bound = Val;
-		fn bind(&self, sup_this: SupThis) -> Result<Val> {
-			let a_ctx = self.uctx.bind(sup_this)?;
-			let b_ctx = Context::enter_using(&a_ctx, &self.value.0);
-			evaluate(b_ctx, &self.value.1)
-		}
-	}
-
+fn evaluate_static_obj_members<'s>(
+	s: &mut Scope<'s>,
+	super_obj: Option<LocalObj<'s>>,
+	ctx: Context<'s>,
+	members: Lir<'s, LObjStaticMembers>,
+) -> LocalVal<'s> {
 	let needs_unbound = members.this.is_some() || members.uses_super;
 
-	let mut bindings: Vec<MaybeUnbound> = Vec::with_capacity(members.bindings.len());
+	let mut bindings: Vec<MaybeUnbound<'s>> = Vec::with_capacity(members.bindings.len());
 
 	let assertion = if needs_unbound {
-		let uctx = CachedUnbound::new(evaluate_locals_unbound(
-			&ctx,
+		let uctx = UnboundLocals::alloc(
+			s,
+			ctx,
 			&members.frame_shape,
 			members.this,
-			members.locals.clone(),
-		));
-		for (binding, field) in members.bindings.iter().zip(members.shape.fields()) {
-			if let Some(v) = evaluate_trivial(&binding.1) {
-				bindings.push(MaybeUnbound::Const(v));
+			members.project(members.get().locals.as_slice()),
+			true,
+		);
+		for binding in &members.get().bindings {
+			if let Some(v) = evaluate_trivial(members.code().expr(binding.1)) {
+				bindings.push(MaybeUnbound::value(v));
 				continue;
 			}
-			bindings.push(MaybeUnbound::Unbound(CcUnbound::new(UnboundField {
-				uctx: uctx.clone(),
-				value: binding.clone(),
-				name: field.name.clone(),
-			})));
+			bindings.push(MaybeUnbound::unbound(
+				s,
+				UnboundValueRooted {
+					uctx,
+					value: members.project(binding),
+				},
+			));
+		}
+		members.get().asserts.as_ref().map(|a| {
+			s.alloc_dyn::<dyn ObjectAssertion, _>(ObjectAssertUnboundRooted {
+				uctx,
+				asserts: members.project(&**a),
+			})
+		})
+	} else {
+		let a_ctx = ctx.enter_frame(s, &members.frame_shape, |s, fill, ctx| {
+			fill_letrec_binds(
+				s,
+				fill,
+				ctx,
+				members.project(members.get().locals.as_slice()),
+			);
+		});
+		for binding in &members.get().bindings {
+			let value = members.expr(binding.1);
+			if let Some(v) = evaluate_trivial(value.get()) {
+				bindings.push(MaybeUnbound::value(v));
+				continue;
+			}
+			let env = a_ctx.enter_using(s, &binding.0);
+			bindings.push(MaybeUnbound::Bound(expr_thunk(s, env, members, binding.1)));
 		}
 		members
+			.get()
 			.asserts
 			.as_ref()
-			.map(|a| CcObjectAssertion::new(evaluate_object_assertions_unbound(uctx, a.clone())))
-	} else {
-		let a_ctx = ctx
-			.pack_captures_sup_this(&members.frame_shape)
-			.enter(|fill, ctx| {
-				fill_letrec_binds(fill, ctx, &members.locals);
-			});
-		for binding in &members.bindings {
-			if let Some(v) = evaluate_trivial(&binding.1) {
-				bindings.push(MaybeUnbound::Const(v));
-				continue;
-			}
-			let env = Context::enter_using(&a_ctx, &binding.0);
-			let value = binding.clone();
-			bindings.push(MaybeUnbound::Bound(Thunk!(move || evaluate(env, &value.1))));
-		}
-		members.asserts.as_ref().map(|a| {
-			CcObjectAssertion::new(evaluate_object_assertions_static(a_ctx.clone(), a.clone()))
-		})
+			.map(|a| evaluate_object_assertions_static(s, a_ctx, members.project(&**a)))
 	};
 
-	let mut builder = ObjValueBuilder::with_capacity(0);
+	let mut builder = LocalObjBuilder::with_capacity(0);
 	if let Some(sup) = super_obj {
 		builder.with_super(sup);
 	}
-	builder.extend_with_core(StaticShapeOopObject::new(
-		members.shape.clone(),
+	let core = s.alloc_dyn::<dyn ObjectCore, _>(StaticShapeOopObject::rooted(
+		members.project(&members.get().shape),
 		bindings,
 		assertion,
 	));
-	Val::Obj(builder.build())
+	builder.extend_with_core(s, core);
+	LocalVal::Obj(builder.build(s))
 }
 
-fn evaluate_obj_members(
-	super_obj: Option<ObjValue>,
-	ctx: Context,
-	members: &LObjMembers,
-) -> Result<Val> {
-	let mut builder = ObjValueBuilder::with_capacity(members.fields.len());
+fn evaluate_obj_members<'s>(
+	s: &mut Scope<'s>,
+	super_obj: Option<LocalObj<'s>>,
+	ctx: Context<'s>,
+	members: Lir<'s, LObjMembers>,
+) -> Result<LocalVal<'s>> {
+	let mut builder = LocalObjBuilder::with_capacity(members.fields.len());
 	if let Some(sup) = super_obj {
 		builder.with_super(sup);
 	}
@@ -630,47 +814,61 @@ fn evaluate_obj_members(
 	let needs_unbound = members.this.is_some() || members.uses_super;
 
 	if needs_unbound {
-		let uctx = CachedUnbound::new(evaluate_locals_unbound(
-			&ctx,
+		let uctx = UnboundLocals::alloc(
+			s,
+			ctx,
 			&members.frame_shape,
 			members.this,
-			members.locals.clone(),
-		));
-		for field in &members.fields {
-			evaluate_field_member_unbound(&mut builder, ctx.clone(), uctx.clone(), field)?;
+			members.project(members.get().locals.as_slice()),
+			true,
+		);
+		for field in &members.get().fields {
+			evaluate_field_member_unbound(s, &mut builder, ctx, uctx, members.project(field))?;
 		}
-		if let Some(asserts_block) = &members.asserts {
-			builder.assert(evaluate_object_assertions_unbound(
-				uctx,
-				asserts_block.clone(),
-			));
+		if let Some(asserts_block) = &members.get().asserts {
+			builder.assert_with(
+				s,
+				ObjectAssertUnboundRooted {
+					uctx,
+					asserts: members.project(&**asserts_block),
+				},
+			);
 		}
 	} else {
-		let a_ctx = ctx
-			.pack_captures_sup_this(&members.frame_shape)
-			.enter(|fill, ctx| {
-				fill_letrec_binds(fill, ctx, &members.locals);
-			});
-		for field in &members.fields {
-			evaluate_field_member_static(&mut builder, ctx.clone(), a_ctx.clone(), field)?;
+		let a_ctx = ctx.enter_frame(s, &members.frame_shape, |s, fill, ctx| {
+			fill_letrec_binds(
+				s,
+				fill,
+				ctx,
+				members.project(members.get().locals.as_slice()),
+			);
+		});
+		for field in &members.get().fields {
+			evaluate_field_member_static(s, &mut builder, ctx, a_ctx, members.project(field))?;
 		}
-		if let Some(asserts_block) = &members.asserts {
-			builder.assert(evaluate_object_assertions_static(
-				a_ctx,
-				asserts_block.clone(),
-			));
+		if let Some(asserts_block) = &members.get().asserts {
+			let assertion =
+				evaluate_object_assertions_static(s, a_ctx, members.project(&**asserts_block));
+			builder.assert(assertion);
 		}
 	}
 
-	Ok(Val::Obj(builder.build()))
+	Ok(LocalVal::Obj(builder.build(s)))
 }
 
-pub fn evaluate_assert(ctx: Context, assertion: &LAssertStmt) -> Result<()> {
-	let LAssertStmt { cond, message } = assertion;
+pub fn evaluate_assert<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	assertion: Lir<'s, LAssertStmt>,
+) -> Result<()> {
+	let LAssertStmt { cond, message } = assertion.get();
 	let assertion_result = in_frame(
 		CallLocation::new(&cond.span),
 		|| "assertion condition".to_owned(),
-		|| bool::from_untyped(evaluate(ctx.clone(), cond)?),
+		|| {
+			let v = evaluate(s, ctx, assertion.expr(cond.value))?;
+			bool::from_untyped(s, v)
+		},
 	)?;
 	if !assertion_result {
 		in_frame(
@@ -678,56 +876,70 @@ pub fn evaluate_assert(ctx: Context, assertion: &LAssertStmt) -> Result<()> {
 			|| "assertion failure".to_owned(),
 			|| {
 				if let Some(msg) = message {
-					bail!(AssertionFailed(evaluate(ctx, msg)?.to_string()?));
+					bail!(AssertionFailed(
+						evaluate(s, ctx, assertion.expr(*msg))?.to_string(s)?
+					));
 				}
-				bail!(AssertionFailed(Val::Null.to_string()?));
+				bail!(AssertionFailed(LocalVal::Null.to_string(s)?));
 			},
 		)?;
 	}
 	Ok(())
 }
 
-fn evaluate_object_assertions_unbound<B: Unbound<Bound = Context>>(
-	uctx: B,
-	asserts: Rc<LObjAsserts>,
-) -> impl ObjectAssertion {
-	#[derive(Trace)]
-	struct ObjectAssert<B: Trace> {
-		uctx: B,
-		asserts: Rc<LObjAsserts>,
+fn evaluate_asserts<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	asserts: Lir<'s, LObjAsserts>,
+) -> Result<()> {
+	for assert in &asserts.get().asserts {
+		evaluate_assert(s, ctx, asserts.project(assert))?;
 	}
-	impl<B: Unbound<Bound = Context>> ObjectAssertion for ObjectAssert<B> {
-		fn run(&self, sup_this: SupThis) -> Result<()> {
-			let a_ctx = self.uctx.bind(sup_this)?;
-			let assert_env = Context::enter_using(&a_ctx, &self.asserts.shape);
-			for assert in &self.asserts.asserts {
-				evaluate_assert(assert_env.clone(), assert)?;
-			}
-			Ok(())
-		}
-	}
-	ObjectAssert { uctx, asserts }
+	Ok(())
 }
-fn evaluate_object_assertions_static(
-	a_ctx: Context,
-	asserts: Rc<LObjAsserts>,
-) -> impl ObjectAssertion {
-	#[derive(Trace)]
-	struct ObjectAssert {
-		assert_env: Context,
-		asserts: Rc<LObjAsserts>,
+
+#[derive(Trace, Debug)]
+struct ObjectAssertUnbound {
+	uctx: Member<UnboundLocals>,
+	asserts: HeapLir<LObjAsserts>,
+}
+impl ObjectAssertion for ObjectAssertUnbound {
+	fn run<'s>(&self, s: &mut Scope<'s>, sup_this: SupThis<'s>) -> Result<()> {
+		let asserts = self.asserts.root(s);
+		let a_ctx = self.uctx.root(s).bind(s, sup_this)?;
+		let assert_env = a_ctx.enter_using(s, &asserts.shape);
+		evaluate_asserts(s, assert_env, asserts)
 	}
-	impl ObjectAssertion for ObjectAssert {
-		fn run(&self, _sup_this: SupThis) -> Result<()> {
-			for assert in &self.asserts.asserts {
-				evaluate_assert(self.assert_env.clone(), assert)?;
-			}
-			Ok(())
-		}
+}
+
+#[derive(Trace)]
+struct ObjectAssertStatic {
+	assert_env: HeapContext,
+	asserts: HeapLir<LObjAsserts>,
+}
+impl fmt::Debug for ObjectAssertStatic {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("ObjectAssertStatic")
+			.field("asserts", &self.asserts)
+			.finish_non_exhaustive()
 	}
-	let assert_env = Context::enter_using(&a_ctx, &asserts.shape);
-	ObjectAssert {
+}
+impl ObjectAssertion for ObjectAssertStatic {
+	fn run<'s>(&self, s: &mut Scope<'s>, _sup_this: SupThis<'s>) -> Result<()> {
+		let assert_env = self.assert_env.root(s);
+		let asserts = self.asserts.root(s);
+		evaluate_asserts(s, assert_env, asserts)
+	}
+}
+
+fn evaluate_object_assertions_static<'s>(
+	s: &mut Scope<'s>,
+	a_ctx: Context<'s>,
+	asserts: Lir<'s, LObjAsserts>,
+) -> Local<'s, dyn ObjectAssertion> {
+	let assert_env = a_ctx.enter_using(s, &asserts.shape);
+	s.alloc_dyn::<dyn ObjectAssertion, _>(ObjectAssertStaticRooted {
 		assert_env,
 		asserts,
-	}
+	})
 }

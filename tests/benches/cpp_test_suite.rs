@@ -44,7 +44,14 @@ fn bench_entry(c: &mut Criterion, path: &Path) {
 		b.iter(|| {
 			let imported = s.evaluate_prepared_snippet(&prepared).expect("evaluated");
 			let res = apply_tla(&HashMap::new(), imported).expect("tla applied");
-			black_box(res.manifest(JsonFormat::cli(3)).expect("manifested"));
+			black_box(
+				res.manifest(JsonFormat::cli(
+					3,
+					#[cfg(feature = "exp-preserve-order")]
+					false,
+				))
+				.expect("manifested"),
+			);
 		});
 	});
 }

@@ -1,115 +1,136 @@
-use std::{cell::RefCell, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 use jrsonnet_evaluator::{
-	Either, IStr, ObjValue, ObjValueBuilder, ResultExt, Thunk, Val, bail,
+	Either, LocalObj, LocalObjBuilder, LocalVal, ResultExt, Thunk, bail,
 	error::{ErrorKind::*, Result},
-	function::{CallLocation, FuncVal, builtin},
+	function::{CallLocation, LocalFunc, builtin},
 	manifest::JsonFormat,
 	typed::{Either2, Either4},
-	val::{ArrValue, equals},
+	val::{LocalArr, equals},
 };
-use jrsonnet_gcmodule::Cc;
+use jrsonnet_gc::{IStr, Member, RootClone as _, Scope, scope};
 
-use crate::Settings;
+use crate::HeapSettings;
 
 #[builtin]
-pub fn builtin_length(x: Either![IStr, ArrValue, ObjValue, FuncVal]) -> u32 {
+pub fn builtin_length<'s>(
+	s: &Scope<'s>,
+	x: Either![IStr, LocalArr<'s>, LocalObj<'s>, LocalFunc<'s>],
+) -> u32 {
 	use Either4::*;
 	match x {
 		A(x) => u32::try_from(x.chars().count()).expect("4g limit"),
 		B(x) => x.len32(),
-		C(x) => x.len32(),
+		C(x) => x.len32(s),
 		D(f) => f.params_len32(),
 	}
 }
 
 #[builtin]
-pub fn builtin_get(
-	o: ObjValue,
+pub fn builtin_get<'s>(
+	s: &mut Scope<'s>,
+	o: LocalObj<'s>,
 	f: IStr,
-	default: Option<Thunk<Val>>,
+	default: Option<Thunk<'s>>,
 	#[default(true)] inc_hidden: bool,
-) -> Result<Val> {
-	let do_default = move || {
+) -> Result<LocalVal<'s>> {
+	let do_default = move |s: &mut Scope<'s>| {
 		let Some(default) = default else {
-			return Ok(Val::Null);
+			return Ok(LocalVal::Null);
 		};
-		default.evaluate()
+		default.evaluate(s)
 	};
 	// Happy path for invisible fields
-	if !inc_hidden && !o.has_field_ex(f.clone(), false) {
-		return do_default();
+	if !inc_hidden && !o.has_field_ex(s, f.clone(), false) {
+		return do_default(s);
 	}
-	let Some(v) = o.get(f)? else {
-		return do_default();
+	let Some(v) = o.get(s, f)? else {
+		return do_default(s);
 	};
 	Ok(v)
 }
 
 #[builtin(fields(
-	settings: Cc<RefCell<Settings>>,
+	settings: Member<HeapSettings>,
 ))]
-pub fn builtin_ext_var(this: &builtin_ext_var, x: IStr) -> Result<Val> {
-	this.settings
-		.borrow()
+pub fn builtin_ext_var<'s>(
+	this: &builtin_ext_var,
+	s: &mut Scope<'s>,
+	x: IStr,
+) -> Result<LocalVal<'s>> {
+	let var = this
+		.settings
+		.get(s)
 		.ext_vars
-		.get(&x)
-		.cloned()
+		.get(&x, s)
 		.ok_or_else(|| UndefinedExternalVariable(x))?
-		.evaluate_tailstrict()
+		.root(s);
+	var.evaluate_tailstrict(s)
 }
 
 #[builtin(fields(
-	settings: Cc<RefCell<Settings>>,
+	settings: Member<HeapSettings>,
 ))]
-pub fn builtin_native(this: &builtin_native, x: IStr) -> Val {
+pub fn builtin_native<'s>(this: &builtin_native, s: &mut Scope<'s>, x: IStr) -> LocalVal<'s> {
 	this.settings
-		.borrow()
+		.get(s)
 		.ext_natives
-		.get(&x)
-		.cloned()
-		.unwrap_or(Val::Null)
+		.get(&x, s)
+		.unwrap_or(LocalVal::Null)
 }
 
 #[builtin(fields(
-	settings: Cc<RefCell<Settings>>,
+	settings: Member<HeapSettings>,
 ))]
-pub fn builtin_trace(
+pub fn builtin_trace<'s>(
 	this: &builtin_trace,
+	s: &mut Scope<'s>,
 	loc: CallLocation,
-	str: Val,
-	rest: Option<Thunk<Val>>,
-) -> Result<Val> {
-	this.settings.borrow().trace_printer.print_trace(
-		loc,
-		match &str {
-			Val::Str(s) => s.clone().into_flat(),
-			Val::Func(f) => format!("{f:?}").into(),
-			v => v.manifest(JsonFormat::debug())?.into(),
-		},
-	);
-	rest.map_or_else(|| Ok(str), |rest| rest.evaluate())
+	str: LocalVal<'s>,
+	rest: Option<Thunk<'s>>,
+) -> Result<LocalVal<'s>> {
+	let message = match &str {
+		LocalVal::Str(s) => s.clone().into_flat(),
+		LocalVal::Func(f) => format!("{f:?}").into(),
+		v => v.manifest(s, JsonFormat::debug())?.into(),
+	};
+	this.settings.get(s).trace_printer.print_trace(loc, message);
+	rest.map_or_else(|| Ok(str), |rest| rest.evaluate(s))
+}
+
+fn arr_prefix_equals<'s>(
+	s: &mut Scope<'s>,
+	a: LocalArr<'s>,
+	a_offset: u32,
+	b: LocalArr<'s>,
+) -> Result<bool> {
+	for i in 0..b.len32() {
+		scope!(let c, s);
+		let a = a.get32(c, a_offset + i)?.expect("in bounds");
+		let b = b.get32(c, i)?.expect("in bounds");
+		if !equals(c, &a, &b)? {
+			return Ok(false);
+		}
+	}
+	Ok(true)
 }
 
 #[allow(clippy::comparison_chain)]
 #[builtin]
-pub fn builtin_starts_with(a: Either![IStr, ArrValue], b: Either![IStr, ArrValue]) -> Result<bool> {
+pub fn builtin_starts_with<'s>(
+	s: &mut Scope<'s>,
+	a: Either![IStr, LocalArr<'s>],
+	b: Either![IStr, LocalArr<'s>],
+) -> Result<bool> {
 	Ok(match (a, b) {
 		(Either2::A(a), Either2::A(b)) => a.starts_with(b.as_str()),
 		(Either2::B(a), Either2::B(b)) => {
 			if b.len() > a.len() {
 				return Ok(false);
 			} else if b.len() == a.len() {
-				return equals(&Val::Arr(a), &Val::Arr(b));
+				return equals(s, &LocalVal::Arr(a), &LocalVal::Arr(b));
 			}
-			for (a, b) in a.iter().take(b.len()).zip(b.iter()) {
-				let a = a?;
-				let b = b?;
-				if !equals(&a, &b)? {
-					return Ok(false);
-				}
-			}
-			true
+			arr_prefix_equals(s, a, 0, b)?
 		}
 		_ => bail!("both arguments should be of the same type"),
 	})
@@ -117,32 +138,32 @@ pub fn builtin_starts_with(a: Either![IStr, ArrValue], b: Either![IStr, ArrValue
 
 #[allow(clippy::comparison_chain)]
 #[builtin]
-pub fn builtin_ends_with(a: Either![IStr, ArrValue], b: Either![IStr, ArrValue]) -> Result<bool> {
+pub fn builtin_ends_with<'s>(
+	s: &mut Scope<'s>,
+	a: Either![IStr, LocalArr<'s>],
+	b: Either![IStr, LocalArr<'s>],
+) -> Result<bool> {
 	Ok(match (a, b) {
 		(Either2::A(a), Either2::A(b)) => a.ends_with(b.as_str()),
 		(Either2::B(a), Either2::B(b)) => {
 			if b.len() > a.len() {
 				return Ok(false);
 			} else if b.len() == a.len() {
-				return equals(&Val::Arr(a), &Val::Arr(b));
+				return equals(s, &LocalVal::Arr(a), &LocalVal::Arr(b));
 			}
-			let a_len = a.len();
-			for (a, b) in a.iter().skip(a_len - b.len()).zip(b.iter()) {
-				let a = a?;
-				let b = b?;
-				if !equals(&a, &b)? {
-					return Ok(false);
-				}
-			}
-			true
+			arr_prefix_equals(s, a, a.len32() - b.len32(), b)?
 		}
 		_ => bail!("both arguments should be of the same type"),
 	})
 }
 
 #[builtin]
-pub fn builtin_assert_equal(a: Val, b: Val) -> Result<bool> {
-	if equals(&a, &b)? {
+pub fn builtin_assert_equal<'s>(
+	s: &mut Scope<'s>,
+	a: LocalVal<'s>,
+	b: LocalVal<'s>,
+) -> Result<bool> {
+	if equals(s, &a, &b)? {
 		return Ok(true);
 	}
 	// TODO: Use debug output format
@@ -156,24 +177,31 @@ pub fn builtin_assert_equal(a: Val, b: Val) -> Result<bool> {
 	let a = if let Some(a) = a.as_str() {
 		format!("<A>\n{a}\n</A>")
 	} else {
-		a.manifest(&format).description("<a> manifestification")?
+		a.manifest(s, &format)
+			.description("<a> manifestification")?
 	};
 	let b = if let Some(b) = b.as_str() {
 		format!("<B>\n{b}\n</B>")
 	} else {
-		b.manifest(&format).description("<b> manifestification")?
+		b.manifest(s, &format)
+			.description("<b> manifestification")?
 	};
 	bail!("assertion failed: A != B\nA: {a}\nB: {b}")
 }
 
 #[builtin]
-pub fn builtin_merge_patch(target: Val, patch: Val) -> Result<Val> {
+pub fn builtin_merge_patch<'s>(
+	s: &mut Scope<'s>,
+	target: LocalVal<'s>,
+	patch: LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
 	let Some(patch) = patch.as_obj() else {
 		return Ok(patch);
 	};
-	let target = target.as_obj().unwrap_or_else(ObjValue::empty);
+	let target = target.as_obj().unwrap_or_else(|| LocalObj::empty(s));
 	let target_fields = target
 		.fields(
+			s,
 			// FIXME: Makes no sense to preserve order for BTreeSet, it would be better to use IndexSet here?
 			// But IndexSet won't allow fast ordered union...
 			// // Makes sense to preserve source ordering where possible.
@@ -187,6 +215,7 @@ pub fn builtin_merge_patch(target: Val, patch: Val) -> Result<Val> {
 		.collect::<BTreeSet<IStr>>();
 	let patch_fields = patch
 		.fields(
+			s,
 			// No need to look at the patch field order, I think?
 			// New fields (that will be appended at the end) will be alphabeticaly-ordered,
 			// but it is fine for jsonpatch, I don't think people write jsonpatch in jsonnet,
@@ -197,22 +226,22 @@ pub fn builtin_merge_patch(target: Val, patch: Val) -> Result<Val> {
 		.into_iter()
 		.collect::<BTreeSet<IStr>>();
 
-	let mut out = ObjValueBuilder::new();
+	let mut out = LocalObjBuilder::new();
 	for field in target_fields.union(&patch_fields) {
-		let Some(field_patch) = patch.get(field.clone())? else {
+		let Some(field_patch) = patch.get(s, field.clone())? else {
 			// All lazy fields might be unified into a single filtered object core instead of creating a thunk per, but this implementation is good enough.
-			let target_field = target.get_lazy(field.clone()).expect(
+			let target_field = target.get_lazy(s, field.clone()).expect(
 				"we're iterating over fields union, if field is missing in patch - it exists in target",
 			);
 			out.field(field.clone()).thunk(target_field);
 			continue;
 		};
-		if matches!(field_patch, Val::Null) {
+		if matches!(field_patch, LocalVal::Null) {
 			continue;
 		}
-		let field_target = target.get(field.clone())?.unwrap_or(Val::Null);
-		out.field(field.clone())
-			.value(builtin_merge_patch(field_target, field_patch)?);
+		let field_target = target.get(s, field.clone())?.unwrap_or(LocalVal::Null);
+		let value = builtin_merge_patch(s, field_target, field_patch)?;
+		out.field(field.clone()).value(value);
 	}
-	Ok(out.build().into())
+	Ok(out.build(s).into())
 }

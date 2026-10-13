@@ -190,6 +190,13 @@ fn main_real(opts: Opts) -> Result<(), Error> {
 	let mut s = State::builder();
 	s.import_resolver(import_resolver).context_initializer(std);
 	let s = s.build();
+	let owned;
+	let s: &State = if opts.gc.skip_teardown() {
+		Box::leak(Box::new(s))
+	} else {
+		owned = s;
+		&owned
+	};
 	let _s = s.enter();
 
 	let input = opts.input.input.ok_or(Error::MissingInputArgument)?;

@@ -1,53 +1,58 @@
 use std::cmp::Ordering;
 
+use jrsonnet_gc::{Scope, scope};
 use jrsonnet_ir::{BinaryOpType, UnaryOpType};
 
 use crate::{
-	Context, Result, Val,
+	Context, LocalVal, Result,
 	analyze::LExpr,
-	arr::ArrValue,
+	arr::LocalArr,
 	bail, error,
 	error::ErrorKind::*,
 	evaluate::evaluate,
+	lir::Lir,
 	stdlib::std_format,
-	typed::IntoUntyped as _,
 	val::{StrValue, equals},
 };
 
-pub fn evaluate_unary_op(op: UnaryOpType, b: &Val) -> Result<Val> {
+pub fn evaluate_unary_op<'s>(op: UnaryOpType, b: &LocalVal<'s>) -> Result<LocalVal<'s>> {
+	use LocalVal::*;
 	use UnaryOpType::*;
-	use Val::*;
 	Ok(match (op, b) {
-		(Plus, Num(n)) => Val::Num(*n),
-		(Minus, Num(n)) => Val::try_num(-n.get())?,
+		(Plus, Num(n)) => LocalVal::Num(*n),
+		(Minus, Num(n)) => LocalVal::try_num(-n.get())?,
 		(Not, Bool(v)) => Bool(!v),
 		#[expect(clippy::cast_precision_loss, reason = "as spec")]
-		(BitNot, Num(n)) => Val::try_num(!n.truncate_for_bitwise()? as f64)?,
+		(BitNot, Num(n)) => LocalVal::try_num(!n.truncate_for_bitwise()? as f64)?,
 		(op, o) => bail!(UnaryOperatorDoesNotOperateOnType(op, o.value_type())),
 	})
 }
 
-pub fn evaluate_add_op(a: &Val, b: &Val) -> Result<Val> {
-	use Val::*;
+pub fn evaluate_add_op<'s>(
+	s: &mut Scope<'s>,
+	a: &LocalVal<'s>,
+	b: &LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
+	use LocalVal::*;
 	Ok(match (a, b) {
-		(Str(v1), Str(v2)) => Str(StrValue::concat(v1.clone(), v2.clone())),
+		(Str(v1), Str(v2)) => Str(StrValue::concat(s, v1.clone(), v2.clone())),
 
-		(Num(a), Str(b)) => Val::string(format!("{a}{b}")),
-		(Str(a), Num(b)) => Val::string(format!("{a}{b}")),
+		(Num(a), Str(b)) => LocalVal::string(format!("{a}{b}")),
+		(Str(a), Num(b)) => LocalVal::string(format!("{a}{b}")),
 
-		(Str(a), o) | (o, Str(a)) if a.is_empty() => Val::string(o.clone().to_string()?),
-		(Str(a), o) => Val::string(format!("{a}{}", o.clone().to_string()?)),
-		(o, Str(a)) => Val::string(format!("{}{a}", o.clone().to_string()?)),
+		(Str(a), o) | (o, Str(a)) if a.is_empty() => LocalVal::string(o.to_string(s)?),
+		(Str(a), o) => LocalVal::string(format!("{a}{}", o.to_string(s)?)),
+		(o, Str(a)) => LocalVal::string(format!("{}{a}", o.to_string(s)?)),
 
-		(Obj(v1), Obj(v2)) => Obj(v2.extend_from(v1.clone())),
-		(Arr(a), Arr(b)) => Val::Arr(
-			ArrValue::extended(a.clone(), b.clone()).ok_or_else(|| error!("array is too large"))?,
+		(Obj(v1), Obj(v2)) => Obj(v2.extend_from(s, *v1)),
+		(Arr(a), Arr(b)) => LocalVal::Arr(
+			LocalArr::extended(s, *a, *b).ok_or_else(|| error!("array is too large"))?,
 		),
 
-		(Num(v1), Num(v2)) => Val::try_num(v1.get() + v2.get())?,
+		(Num(v1), Num(v2)) => LocalVal::try_num(v1.get() + v2.get())?,
 
 		#[cfg(feature = "exp-bigint")]
-		(BigInt(a), BigInt(b)) => BigInt(Box::new(&**a + &**b)),
+		(BigInt(a), BigInt(b)) => BigInt(s.alloc(crate::val::BigIntBox(&a.0 + &b.0))),
 
 		_ => bail!(BinaryOperatorDoesNotOperateOnValues(
 			BinaryOpType::Add,
@@ -57,13 +62,18 @@ pub fn evaluate_add_op(a: &Val, b: &Val) -> Result<Val> {
 	})
 }
 
-pub fn evaluate_sub_op(a: &Val, b: &Val) -> Result<Val> {
-	use Val::*;
+#[cfg_attr(not(feature = "exp-bigint"), allow(clippy::needless_pass_by_ref_mut))]
+pub fn evaluate_sub_op<'s>(
+	#[cfg_attr(not(feature = "exp-bigint"), allow(unused_variables))] s: &mut Scope<'s>,
+	a: &LocalVal<'s>,
+	b: &LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
+	use LocalVal::*;
 	Ok(match (a, b) {
-		(Num(v1), Num(v2)) => Val::try_num(v1.get() - v2.get())?,
+		(Num(v1), Num(v2)) => LocalVal::try_num(v1.get() - v2.get())?,
 
 		#[cfg(feature = "exp-bigint")]
-		(BigInt(a), BigInt(b)) => BigInt(Box::new(&**a - &**b)),
+		(BigInt(a), BigInt(b)) => BigInt(s.alloc(crate::val::BigIntBox(&a.0 - &b.0))),
 
 		// TODO: Support objects and arrays
 		_ => bail!(BinaryOperatorDoesNotOperateOnValues(
@@ -74,26 +84,31 @@ pub fn evaluate_sub_op(a: &Val, b: &Val) -> Result<Val> {
 	})
 }
 
-pub fn evaluate_mul_op(a: &Val, b: &Val) -> Result<Val> {
-	use Val::*;
+#[cfg_attr(not(feature = "exp-bigint"), allow(clippy::needless_pass_by_ref_mut))]
+pub fn evaluate_mul_op<'s>(
+	#[cfg_attr(not(feature = "exp-bigint"), allow(unused_variables))] s: &mut Scope<'s>,
+	a: &LocalVal<'s>,
+	b: &LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
+	use LocalVal::*;
 	Ok(match (a, b) {
 		#[expect(
 			clippy::cast_possible_truncation,
 			clippy::cast_sign_loss,
 			reason = "should not be used with values too large, negative == 0"
 		)]
-		(Str(s), Num(c)) => Val::string(s.to_string().repeat(c.get() as usize)),
+		(Str(s), Num(c)) => LocalVal::string(s.to_string().repeat(c.get() as usize)),
 		#[expect(
 			clippy::cast_possible_truncation,
 			clippy::cast_sign_loss,
 			reason = "should not be used with values too large"
 		)]
-		(Num(c), Str(s)) => Val::string(s.to_string().repeat(c.get() as usize)),
+		(Num(c), Str(s)) => LocalVal::string(s.to_string().repeat(c.get() as usize)),
 
-		(Num(v1), Num(v2)) => Val::try_num(v1.get() * v2.get())?,
+		(Num(v1), Num(v2)) => LocalVal::try_num(v1.get() * v2.get())?,
 
 		#[cfg(feature = "exp-bigint")]
-		(BigInt(a), BigInt(b)) => BigInt(Box::new(&**a * &**b)),
+		(BigInt(a), BigInt(b)) => BigInt(s.alloc(crate::val::BigIntBox(&a.0 * &b.0))),
 
 		_ => bail!(BinaryOperatorDoesNotOperateOnValues(
 			BinaryOpType::Mul,
@@ -103,32 +118,37 @@ pub fn evaluate_mul_op(a: &Val, b: &Val) -> Result<Val> {
 	})
 }
 
-fn is_attempt_to_divide_by_zero(a: &Val, b: &Val) -> bool {
-	use Val::*;
+fn is_attempt_to_divide_by_zero(a: &LocalVal<'_>, b: &LocalVal<'_>) -> bool {
+	use LocalVal::*;
 	match (a, b) {
 		// string format
 		(Str(_), _) => false,
 
 		(_, Num(b)) => **b == 0.,
 		#[cfg(feature = "exp-bigint")]
-		(_, BigInt(b)) => **b == num_bigint::BigInt::ZERO,
+		(_, BigInt(b)) => b.0 == num_bigint::BigInt::ZERO,
 
 		// something else
 		_ => false,
 	}
 }
 
-pub fn evaluate_div_op(a: &Val, b: &Val) -> Result<Val> {
-	use Val::*;
+#[cfg_attr(not(feature = "exp-bigint"), allow(clippy::needless_pass_by_ref_mut))]
+pub fn evaluate_div_op<'s>(
+	#[cfg_attr(not(feature = "exp-bigint"), allow(unused_variables))] s: &mut Scope<'s>,
+	a: &LocalVal<'s>,
+	b: &LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
+	use LocalVal::*;
 
 	if is_attempt_to_divide_by_zero(a, b) {
 		bail!(DivisionByZero);
 	}
 
 	Ok(match (a, b) {
-		(Num(a), Num(b)) => Val::try_num(a.get() / b.get())?,
+		(Num(a), Num(b)) => LocalVal::try_num(a.get() / b.get())?,
 		#[cfg(feature = "exp-bigint")]
-		(BigInt(a), BigInt(b)) => BigInt(Box::new(&**a / &**b)),
+		(BigInt(a), BigInt(b)) => BigInt(s.alloc(crate::val::BigIntBox(&a.0 / &b.0))),
 		(a, b) => bail!(BinaryOperatorDoesNotOperateOnValues(
 			BinaryOpType::Div,
 			a.value_type(),
@@ -137,19 +157,23 @@ pub fn evaluate_div_op(a: &Val, b: &Val) -> Result<Val> {
 	})
 }
 
-pub fn evaluate_mod_op(a: &Val, b: &Val) -> Result<Val> {
-	use Val::*;
+pub fn evaluate_mod_op<'s>(
+	s: &mut Scope<'s>,
+	a: &LocalVal<'s>,
+	b: &LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
+	use LocalVal::*;
 
 	if is_attempt_to_divide_by_zero(a, b) {
 		bail!(DivisionByZero);
 	}
 
 	Ok(match (a, b) {
-		(Num(a), Num(b)) => Val::try_num(a.get() % b.get())?,
+		(Num(a), Num(b)) => LocalVal::try_num(a.get() % b.get())?,
 		#[cfg(feature = "exp-bigint")]
-		(BigInt(a), BigInt(b)) => BigInt(Box::new(&**a % &**b)),
+		(BigInt(a), BigInt(b)) => BigInt(s.alloc(crate::val::BigIntBox(&a.0 % &b.0))),
 		(Str(str), vals) => {
-			String::into_untyped(std_format(&str.clone().into_flat(), vals.clone())?)?
+			LocalVal::string(std_format(s, &str.clone().into_flat(), vals.clone())?)
 		}
 		(a, b) => bail!(BinaryOperatorDoesNotOperateOnValues(
 			BinaryOpType::Mod,
@@ -159,22 +183,28 @@ pub fn evaluate_mod_op(a: &Val, b: &Val) -> Result<Val> {
 	})
 }
 
-pub fn evaluate_compare_op(a: &Val, b: &Val, op: BinaryOpType) -> Result<Ordering> {
-	use Val::*;
+pub fn evaluate_compare_op<'s>(
+	s: &mut Scope<'s>,
+	a: &LocalVal<'s>,
+	b: &LocalVal<'s>,
+	op: BinaryOpType,
+) -> Result<Ordering> {
+	use LocalVal::*;
 	Ok(match (a, b) {
 		(Str(a), Str(b)) => a.cmp(b),
 
 		(Num(a), Num(b)) => a.cmp(b),
 
 		#[cfg(feature = "exp-bigint")]
-		(BigInt(a), BigInt(b)) => a.cmp(b),
+		(BigInt(a), BigInt(b)) => a.0.cmp(&b.0),
 
 		(Arr(a), Arr(b)) => {
-			let ai = a.iter();
-			let bi = b.iter();
-
-			for (a, b) in ai.zip(bi) {
-				let ord = evaluate_compare_op(&a?, &b?, op)?;
+			let len = a.len32().min(b.len32());
+			for i in 0..len {
+				scope!(let c, s);
+				let av = a.get32(c, i)?.expect("in bounds");
+				let bv = b.get32(c, i)?.expect("in bounds");
+				let ord = evaluate_compare_op(c, &av, &bv, op)?;
 				if !ord.is_eq() {
 					return Ok(ord);
 				}
@@ -190,45 +220,67 @@ pub fn evaluate_compare_op(a: &Val, b: &Val, op: BinaryOpType) -> Result<Orderin
 }
 
 /// Short-circuit operators (`||`, `&&`, `??`) and `in super`
-pub fn evaluate_binary_op(ctx: Context, a: &LExpr, op: BinaryOpType, b: &LExpr) -> Result<Val> {
+pub fn evaluate_binary_op<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	a: Lir<'s>,
+	op: BinaryOpType,
+	b: Lir<'s>,
+) -> Result<LocalVal<'s>> {
 	use BinaryOpType::*;
-	use Val::*;
+	use LocalVal::*;
 
-	Ok(match (evaluate(ctx.clone(), a)?, op, b) {
-		(Bool(true), Or, _) => Val::Bool(true),
-		(Bool(false), And, _) => Val::Bool(false),
+	Ok(match (evaluate(s, ctx, a)?, op, b.get()) {
+		(Bool(true), Or, _) => LocalVal::Bool(true),
+		(Bool(false), And, _) => LocalVal::Bool(false),
 		#[cfg(feature = "exp-null-coaelse")]
-		(Null, NullCoaelse, eb) => evaluate(ctx, eb)?,
+		(Null, NullCoaelse, _) => evaluate(s, ctx, b)?,
 		#[cfg(feature = "exp-null-coaelse")]
 		(a, NullCoaelse, _) => a,
-		(a, In, LExpr::Super) => {
-			let sup_this = ctx.try_sup_this()?;
-			if !sup_this.has_super() {
-				return Ok(Val::Bool(false));
-			}
-			return Ok(Val::Bool(sup_this.field_in_super(a.to_string()?)));
+		(a, In, LExpr::Super) => return evaluate_in_super(s, ctx, &a),
+		(a, op, _) => {
+			let b = evaluate(s, ctx, b)?;
+			evaluate_binary_op_eager(s, &a, op, &b)?
 		}
-		(a, op, eb) => evaluate_binary_op_eager(&a, op, &evaluate(ctx, eb)?)?,
 	})
+}
+
+#[inline(never)]
+fn evaluate_in_super<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	a: &LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
+	let sup_this = ctx.try_sup_this(s)?;
+	if !sup_this.has_super() {
+		return Ok(LocalVal::Bool(false));
+	}
+	let field = a.to_string(s)?;
+	Ok(LocalVal::Bool(sup_this.field_in_super(s, field)))
 }
 
 /// Evaluation of non-short-circuiting binary operators
 /// short-circuit operators will be thrown out of here.
-fn evaluate_binary_op_eager(a: &Val, op: BinaryOpType, b: &Val) -> Result<Val> {
+fn evaluate_binary_op_eager<'s>(
+	s: &mut Scope<'s>,
+	a: &LocalVal<'s>,
+	op: BinaryOpType,
+	b: &LocalVal<'s>,
+) -> Result<LocalVal<'s>> {
 	use BinaryOpType::*;
-	use Val::*;
+	use LocalVal::*;
 	Ok(match (a, op, b) {
-		(a, Eq, b) => Bool(equals(a, b)?),
-		(a, Neq, b) => Bool(!equals(a, b)?),
+		(a, Eq, b) => Bool(equals(s, a, b)?),
+		(a, Neq, b) => Bool(!equals(s, a, b)?),
 
-		(a, Lt, b) => Bool(evaluate_compare_op(a, b, Lt)?.is_lt()),
-		(a, Gt, b) => Bool(evaluate_compare_op(a, b, Gt)?.is_gt()),
-		(a, Lte, b) => Bool(evaluate_compare_op(a, b, Lte)?.is_le()),
-		(a, Gte, b) => Bool(evaluate_compare_op(a, b, Gte)?.is_ge()),
+		(a, Lt, b) => Bool(evaluate_compare_op(s, a, b, Lt)?.is_lt()),
+		(a, Gt, b) => Bool(evaluate_compare_op(s, a, b, Gt)?.is_gt()),
+		(a, Lte, b) => Bool(evaluate_compare_op(s, a, b, Lte)?.is_le()),
+		(a, Gte, b) => Bool(evaluate_compare_op(s, a, b, Gte)?.is_ge()),
 
 		(Str(a), In, Obj(obj)) => {
 			// standalone super obj should not reach this path, because of short-circuit impl
-			Bool(obj.has_field_ex(a.clone().into_flat(), true))
+			Bool(obj.has_field_ex(s, a.clone().into_flat(), true))
 		}
 
 		// Bool X Bool
@@ -244,11 +296,11 @@ fn evaluate_binary_op_eager(a: &Val, op: BinaryOpType, b: &Val) -> Result<Val> {
 		#[cfg(feature = "exp-null-coaelse")]
 		(_, NullCoaelse, _) => panic!("?? should return from short-circuit impl"),
 
-		(a, Add, b) => evaluate_add_op(a, b)?,
-		(a, Sub, b) => evaluate_sub_op(a, b)?,
-		(a, Mul, b) => evaluate_mul_op(a, b)?,
-		(a, Div, b) => evaluate_div_op(a, b)?,
-		(a, Mod, b) => evaluate_mod_op(a, b)?,
+		(a, Add, b) => evaluate_add_op(s, a, b)?,
+		(a, Sub, b) => evaluate_sub_op(s, a, b)?,
+		(a, Mul, b) => evaluate_mul_op(s, a, b)?,
+		(a, Div, b) => evaluate_div_op(s, a, b)?,
+		(a, Mod, b) => evaluate_mod_op(s, a, b)?,
 
 		(Num(v1), BitAnd, Num(v2)) =>
 		{
@@ -256,7 +308,7 @@ fn evaluate_binary_op_eager(a: &Val, op: BinaryOpType, b: &Val) -> Result<Val> {
 				clippy::cast_precision_loss,
 				reason = "values are within safe integer ranges"
 			)]
-			Val::try_num((v1.truncate_for_bitwise()? & v2.truncate_for_bitwise()?) as f64)?
+			LocalVal::try_num((v1.truncate_for_bitwise()? & v2.truncate_for_bitwise()?) as f64)?
 		}
 		(Num(v1), BitOr, Num(v2)) =>
 		{
@@ -264,7 +316,7 @@ fn evaluate_binary_op_eager(a: &Val, op: BinaryOpType, b: &Val) -> Result<Val> {
 				clippy::cast_precision_loss,
 				reason = "values are within safe integer ranges"
 			)]
-			Val::try_num((v1.truncate_for_bitwise()? | v2.truncate_for_bitwise()?) as f64)?
+			LocalVal::try_num((v1.truncate_for_bitwise()? | v2.truncate_for_bitwise()?) as f64)?
 		}
 		(Num(v1), BitXor, Num(v2)) =>
 		{
@@ -272,7 +324,7 @@ fn evaluate_binary_op_eager(a: &Val, op: BinaryOpType, b: &Val) -> Result<Val> {
 				clippy::cast_precision_loss,
 				reason = "values are within safe integer ranges"
 			)]
-			Val::try_num((v1.truncate_for_bitwise()? ^ v2.truncate_for_bitwise()?) as f64)?
+			LocalVal::try_num((v1.truncate_for_bitwise()? ^ v2.truncate_for_bitwise()?) as f64)?
 		}
 		(Num(v1), Lhs, Num(v2)) => {
 			if v2.get() < 0.0 {
@@ -290,7 +342,7 @@ fn evaluate_binary_op_eager(a: &Val, op: BinaryOpType, b: &Val) -> Result<Val> {
 				clippy::cast_sign_loss,
 				reason = "checked as original impl"
 			)]
-			Val::try_num(base.wrapping_shl(exp as u32) as f64)?
+			LocalVal::try_num(base.wrapping_shl(exp as u32) as f64)?
 		}
 		(Num(v1), Rhs, Num(v2)) => {
 			if v2.get() < 0.0 {
@@ -303,7 +355,7 @@ fn evaluate_binary_op_eager(a: &Val, op: BinaryOpType, b: &Val) -> Result<Val> {
 			)]
 			let exp = ((v2.get() as i64) & 63) as u32;
 			#[expect(clippy::cast_precision_loss, reason = "checked as upstream impl")]
-			Val::try_num(v1.truncate_for_bitwise()?.wrapping_shr(exp) as f64)?
+			LocalVal::try_num(v1.truncate_for_bitwise()?.wrapping_shr(exp) as f64)?
 		}
 
 		// Bigint X Bigint

@@ -1,9 +1,10 @@
 use std::{borrow::Cow, fmt::Write};
 
 use jrsonnet_evaluator::{
-	Result, ResultExt, Val, bail, in_description_frame,
+	LocalVal, Result, ResultExt, bail, in_description_frame,
 	manifest::{ManifestFormat, escape_string_json_buf},
 };
+use jrsonnet_gc::{Scope, scope};
 
 pub struct YamlFormat<'s> {
 	/// Padding before fields, i.e
@@ -64,8 +65,13 @@ impl YamlFormat<'_> {
 	}
 }
 impl ManifestFormat for YamlFormat<'_> {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
-		manifest_yaml_ex_buf(val, buf, &mut String::new(), self)
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
+		manifest_yaml_ex_buf(s, val, buf, &mut String::new(), self)
 	}
 }
 
@@ -164,30 +170,35 @@ fn bare_safe(key: &str) -> bool {
 }
 
 #[allow(dead_code)]
-fn manifest_yaml_ex(val: &Val, options: &YamlFormat<'_>) -> Result<String> {
+fn manifest_yaml_ex<'s>(
+	s: &mut Scope<'s>,
+	val: &LocalVal<'s>,
+	options: &YamlFormat<'_>,
+) -> Result<String> {
 	let mut out = String::new();
-	manifest_yaml_ex_buf(val, &mut out, &mut String::new(), options)?;
+	manifest_yaml_ex_buf(s, val, &mut out, &mut String::new(), options)?;
 	Ok(out)
 }
 
 #[allow(clippy::too_many_lines)]
-fn manifest_yaml_ex_buf(
-	val: &Val,
+fn manifest_yaml_ex_buf<'s>(
+	s: &mut Scope<'s>,
+	val: &LocalVal<'s>,
 	buf: &mut String,
 	cur_padding: &mut String,
 	options: &YamlFormat<'_>,
 ) -> Result<()> {
 	match val {
-		Val::Bool(v) => {
+		LocalVal::Bool(v) => {
 			if *v {
 				buf.push_str("true");
 			} else {
 				buf.push_str("false");
 			}
 		}
-		Val::Null => buf.push_str("null"),
-		Val::Str(s) => {
-			let s = s.clone().into_flat();
+		LocalVal::Null => buf.push_str("null"),
+		LocalVal::Str(str) => {
+			let s = str.clone().into_flat();
 			if s.is_empty() {
 				buf.push_str("\"\"");
 			} else if let Some(s) = s.strip_suffix('\n') {
@@ -212,21 +223,25 @@ fn manifest_yaml_ex_buf(
 				escape_string_json_buf(&s, buf);
 			}
 		}
-		Val::Num(n) => write!(buf, "{}", *n).unwrap(),
+		LocalVal::Num(n) => write!(buf, "{}", *n).unwrap(),
 		#[cfg(feature = "exp-bigint")]
-		Val::BigInt(n) => write!(buf, "{}", *n).unwrap(),
-		Val::Arr(a) => {
+		LocalVal::BigInt(n) => write!(buf, "{}", n.0).unwrap(),
+		LocalVal::Arr(a) => {
 			let mut had_items = false;
-			for (i, item) in a.iter().enumerate() {
+			for i in 0..a.len32() {
 				had_items = true;
-				let item = item.with_description(|| format!("elem <{i}> evaluation"))?;
+				scope!(let c, s);
+				let item = a
+					.get32(c, i)
+					.with_description(|| format!("elem <{i}> evaluation"))?
+					.expect("in bounds");
 				if i != 0 {
 					buf.push('\n');
 					buf.push_str(cur_padding);
 				}
 				buf.push('-');
 				match &item {
-					Val::Arr(a) if !a.is_empty() => {
+					LocalVal::Arr(a) if !a.is_empty() => {
 						buf.push('\n');
 						buf.push_str(cur_padding);
 						buf.push_str(&options.padding);
@@ -234,8 +249,8 @@ fn manifest_yaml_ex_buf(
 					_ => buf.push(' '),
 				}
 				let extra_padding = match &item {
-					Val::Arr(a) => !a.is_empty(),
-					Val::Obj(o) => !o.is_empty(),
+					LocalVal::Arr(a) => !a.is_empty(),
+					LocalVal::Obj(o) => !o.is_empty(c),
 					_ => false,
 				};
 				let prev_len = cur_padding.len();
@@ -244,7 +259,7 @@ fn manifest_yaml_ex_buf(
 				}
 				in_description_frame(
 					|| format!("elem <{i}> manifestification"),
-					|| manifest_yaml_ex_buf(&item, buf, cur_padding, options),
+					|| manifest_yaml_ex_buf(c, &item, buf, cur_padding, options),
 				)?;
 				cur_padding.truncate(prev_len);
 			}
@@ -252,17 +267,23 @@ fn manifest_yaml_ex_buf(
 				buf.push_str("[]");
 			}
 		}
-		Val::Obj(o) => {
+		LocalVal::Obj(o) => {
 			let mut had_fields = false;
-			for (i, (key, value)) in o
-				.iter(
+			for (i, key) in o
+				.fields(
+					s,
 					#[cfg(feature = "exp-preserve-order")]
 					options.preserve_order,
 				)
+				.into_iter()
 				.enumerate()
 			{
 				had_fields = true;
-				let value = value.with_description(|| format!("field <{key}> evaluation"))?;
+				scope!(let c, s);
+				let value = o
+					.get(c, key.clone())
+					.with_description(|| format!("field <{key}> evaluation"))?
+					.expect("iterating over keys, field exists");
 				if i != 0 {
 					buf.push('\n');
 					buf.push_str(cur_padding);
@@ -275,13 +296,13 @@ fn manifest_yaml_ex_buf(
 				buf.push(':');
 				let prev_len = cur_padding.len();
 				match &value {
-					Val::Arr(a) if !a.is_empty() => {
+					LocalVal::Arr(a) if !a.is_empty() => {
 						buf.push('\n');
 						buf.push_str(cur_padding);
 						buf.push_str(&options.arr_element_padding);
 						cur_padding.push_str(&options.arr_element_padding);
 					}
-					Val::Obj(o) if !o.is_empty() => {
+					LocalVal::Obj(o) if !o.is_empty(c) => {
 						buf.push('\n');
 						buf.push_str(cur_padding);
 						buf.push_str(&options.padding);
@@ -291,7 +312,7 @@ fn manifest_yaml_ex_buf(
 				}
 				in_description_frame(
 					|| format!("field <{key}> manifestification"),
-					|| manifest_yaml_ex_buf(&value, buf, cur_padding, options),
+					|| manifest_yaml_ex_buf(c, &value, buf, cur_padding, options),
 				)?;
 				cur_padding.truncate(prev_len);
 			}
@@ -299,7 +320,7 @@ fn manifest_yaml_ex_buf(
 				buf.push_str("{}");
 			}
 		}
-		Val::Func(_) => bail!("tried to manifest function"),
+		LocalVal::Func(_) => bail!("tried to manifest function"),
 	}
 	Ok(())
 }

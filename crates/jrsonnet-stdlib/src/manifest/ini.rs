@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use jrsonnet_evaluator::{
-	IStr, ObjValue, Result, ResultExt, Val,
+	LocalObj, LocalVal, Result, ResultExt,
 	manifest::{ManifestFormat, ToStringFormat},
 	typed::{FromUntyped, Typed},
 };
+use jrsonnet_gc::{IStr, Scope, scope};
 
 pub struct IniFormat {
 	#[cfg(feature = "exp-preserve-order")]
@@ -30,67 +31,94 @@ impl IniFormat {
 }
 
 impl ManifestFormat for IniFormat {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
-		manifest_ini_obj(
-			self,
-			IniObj::from_untyped(val.clone()).description("ini object structure")?,
-			buf,
-		)
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
+		let obj = IniObj::from_untyped(s, val.clone()).description("ini object structure")?;
+		manifest_ini_obj(s, self, obj, buf)
 	}
 }
 
-fn manifest_ini_body(
+fn manifest_ini_body<'s>(
+	s: &mut Scope<'s>,
 	#[cfg(feature = "exp-preserve-order")] format: &IniFormat,
-	body: ObjValue,
+	body: LocalObj<'s>,
 	out: &mut String,
 ) -> Result<()> {
-	for (i, (key, value)) in body
-		.iter(
+	for (i, key) in body
+		.fields(
+			s,
 			#[cfg(feature = "exp-preserve-order")]
 			format.preserve_order,
 		)
+		.into_iter()
 		.enumerate()
 	{
 		if i != 0 || !out.is_empty() {
 			out.push('\n');
 		}
-		let value = value.with_description(|| format!("field <{key}> evaluation"))?;
-		let manifest_desc = || format!("field <{key}> manifestification");
-		if let Some(arr) = value.as_arr() {
-			for (i, ele) in arr.iter().enumerate() {
-				if i != 0 {
-					out.push('\n');
-				}
-				let ele = ele
-					.with_description(|| format!("elem <{i}> evaluation"))
-					.with_description(manifest_desc)?;
-				out.push_str(&key);
-				out.push_str(" = ");
-				ToStringFormat
-					.manifest_buf(&ele, out)
-					.with_description(manifest_desc)?;
+		scope!(let c, s);
+		manifest_ini_field(c, body, &key, out)?;
+	}
+	Ok(())
+}
+
+fn manifest_ini_field<'s>(
+	s: &mut Scope<'s>,
+	body: LocalObj<'s>,
+	key: &IStr,
+	out: &mut String,
+) -> Result<()> {
+	let value = body
+		.get(s, key.clone())
+		.with_description(|| format!("field <{key}> evaluation"))?
+		.expect("iterating over keys, field exists");
+	let manifest_desc = || format!("field <{key}> manifestification");
+	if let Some(arr) = value.as_arr() {
+		for i in 0..arr.len32() {
+			if i != 0 {
+				out.push('\n');
 			}
-		} else {
-			out.push_str(&key);
+			let ele = arr
+				.get32(s, i)
+				.with_description(|| format!("elem <{i}> evaluation"))
+				.with_description(manifest_desc)?
+				.expect("in bounds");
+			out.push_str(key);
 			out.push_str(" = ");
 			ToStringFormat
-				.manifest_buf(&value, out)
+				.manifest_buf(s, &ele, out)
 				.with_description(manifest_desc)?;
 		}
+	} else {
+		out.push_str(key);
+		out.push_str(" = ");
+		ToStringFormat
+			.manifest_buf(s, &value, out)
+			.with_description(manifest_desc)?;
 	}
 	Ok(())
 }
 
 #[derive(Typed, FromUntyped)]
-struct IniObj {
-	main: Option<ObjValue>,
+struct IniObj<'s> {
+	main: Option<LocalObj<'s>>,
 	// TODO: Preserve section order?
-	sections: BTreeMap<IStr, ObjValue>,
+	sections: BTreeMap<IStr, LocalObj<'s>>,
 }
 
-fn manifest_ini_obj(format: &IniFormat, obj: IniObj, out: &mut String) -> Result<()> {
+fn manifest_ini_obj<'s>(
+	s: &mut Scope<'s>,
+	format: &IniFormat,
+	obj: IniObj<'s>,
+	out: &mut String,
+) -> Result<()> {
 	if let Some(main) = obj.main {
 		manifest_ini_body(
+			s,
 			#[cfg(feature = "exp-preserve-order")]
 			format,
 			main,
@@ -106,6 +134,7 @@ fn manifest_ini_obj(format: &IniFormat, obj: IniObj, out: &mut String) -> Result
 		out.push_str(&section);
 		out.push(']');
 		manifest_ini_body(
+			s,
 			#[cfg(feature = "exp-preserve-order")]
 			format,
 			val,

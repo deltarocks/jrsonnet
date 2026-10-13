@@ -1,7 +1,8 @@
 use clap::Parser;
 use jrsonnet_evaluator::{
-	IStr, error::Result, gc::WithCapacityExt as _, rustc_hash::FxHashMap, tla::TlaArg,
+	error::Result, gc::WithCapacityExt as _, rustc_hash::FxHashMap, tla::TlaArg,
 };
+use jrsonnet_gc::IStr;
 
 use crate::{ExtFile, ExtStr};
 

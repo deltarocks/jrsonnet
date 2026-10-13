@@ -1,25 +1,25 @@
 use std::{cmp::Ordering, convert::Infallible, fmt};
 
-use jrsonnet_gcmodule::{Acyclic, Trace};
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::{IStr, Leaf, Scope, Trace};
 use jrsonnet_ir::{
-	BinaryOpType, ConvertNumValueError, Source, SourcePath, Span, Spanned, UnaryOpType,
+	BinaryOpType, ConvertNumValueError, Source, SourcePath, SourceSpan, UnaryOpType,
 };
 use jrsonnet_types::ValType;
 use thiserror::Error;
 
 use crate::{
-	ObjValue, ResolvePathOwned,
+	LocalObj, ResolvePathOwned,
 	analyze::Diagnostic,
 	function::{CallLocation, FunctionSignature, ParamName},
+	lir::Spanned,
 	stdlib::format::FormatError,
 	typed::TypeLocError,
 };
 
-#[derive(Debug, Clone, Acyclic)]
+#[derive(Debug, Clone, Leaf)]
 pub struct SyntaxError {
 	pub message: String,
-	pub location: Span,
+	pub location: SourceSpan,
 }
 impl fmt::Display for SyntaxError {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,7 +77,7 @@ pub(crate) fn suggest_names<'a, 'b>(
 			}
 			debug_assert!(
 				def.as_str() != name.as_str(),
-				"string pooling failure: look for DOC(string-pooling) comment in jrsonnet-interner"
+				"string pooling failure, did you mess with multithreading?"
 			);
 
 			Some((conf, def.clone()))
@@ -87,8 +87,9 @@ pub(crate) fn suggest_names<'a, 'b>(
 	heap.into_iter().map(|v| v.1).collect()
 }
 
-pub(crate) fn suggest_object_fields(v: &ObjValue, key: IStr) -> Vec<IStr> {
+pub(crate) fn suggest_object_fields(s: &Scope<'_>, v: LocalObj<'_>, key: IStr) -> Vec<IStr> {
 	let fields = v.fields_ex(
+		s,
 		true,
 		#[cfg(feature = "exp-preserve-order")]
 		false,
@@ -98,7 +99,7 @@ pub(crate) fn suggest_object_fields(v: &ObjValue, key: IStr) -> Vec<IStr> {
 
 /// Possible errors
 #[allow(missing_docs)]
-#[derive(Error, Debug, Clone, Trace)]
+#[derive(Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum ErrorKind {
 	#[error("intrinsic not found: {0}")]
@@ -224,7 +225,7 @@ pub enum ErrorKind {
 
 	#[cfg(feature = "anyhow-error")]
 	#[error(transparent)]
-	Other(#[trace(skip)] std::rc::Rc<anyhow::Error>),
+	Other(std::rc::Rc<anyhow::Error>),
 }
 
 #[cfg(feature = "anyhow-error")]
@@ -252,19 +253,25 @@ impl From<Infallible> for Error {
 }
 
 /// Single stack trace frame
-#[derive(Clone, Debug, Trace)]
+#[derive(Clone, Debug)]
 pub struct StackTraceElement {
 	/// Source of this frame
 	/// Some frames only act as description, without attached source
-	pub location: Option<Span>,
+	pub location: Option<SourceSpan>,
 	/// Frame description
 	pub desc: String,
 }
-#[derive(Debug, Clone, Trace)]
+#[derive(Debug, Clone)]
 pub struct StackTrace(pub Vec<StackTraceElement>);
 
-#[derive(Clone, Trace)]
+#[derive(Clone)]
 pub struct Error(Box<(ErrorKind, StackTrace)>);
+
+jrsonnet_gc::unsafe_leaf!(Error);
+
+#[derive(Trace)]
+#[gc(drop = deferred)]
+pub struct ErrorBox(#[gc(leaf)] pub Error);
 
 #[cfg(target_pointer_width = "64")]
 static_assertions::assert_eq_size!(Error, usize);
@@ -309,20 +316,20 @@ impl fmt::Debug for Error {
 impl std::error::Error for Error {}
 
 pub trait ErrorSource {
-	fn to_location(self) -> Option<Span>;
+	fn to_location(self) -> Option<SourceSpan>;
 }
-impl<T: Acyclic> ErrorSource for &Spanned<T> {
-	fn to_location(self) -> Option<Span> {
+impl<T> ErrorSource for &Spanned<T> {
+	fn to_location(self) -> Option<SourceSpan> {
 		Some(self.span.clone())
 	}
 }
-impl ErrorSource for &Span {
-	fn to_location(self) -> Option<Span> {
+impl ErrorSource for &SourceSpan {
+	fn to_location(self) -> Option<SourceSpan> {
 		Some(self.clone())
 	}
 }
 impl ErrorSource for CallLocation<'_> {
-	fn to_location(self) -> Option<Span> {
+	fn to_location(self) -> Option<SourceSpan> {
 		self.0.cloned()
 	}
 }
@@ -348,31 +355,39 @@ pub trait ResultExt: Sized {
 	}
 }
 impl<T> ResultExt for Result<T, Error> {
+	#[inline]
 	fn with_description<O: Into<String>>(mut self, msg: impl FnOnce() -> O) -> Self {
 		if let Err(e) = &mut self {
-			let trace = e.trace_mut();
-			trace.0.push(StackTraceElement {
-				location: None,
-				desc: msg().into(),
-			});
+			push_description(e, None::<&SourceSpan>, msg);
 		}
 		self
 	}
 
+	#[inline]
 	fn with_description_src<O: Into<String>>(
 		mut self,
 		src: impl ErrorSource,
 		msg: impl FnOnce() -> O,
 	) -> Self {
 		if let Err(e) = &mut self {
-			let trace = e.trace_mut();
-			trace.0.push(StackTraceElement {
-				location: src.to_location(),
-				desc: msg().into(),
-			});
+			push_description(e, Some(src), msg);
 		}
 		self
 	}
+}
+
+#[cold]
+#[inline(never)]
+fn push_description<O: Into<String>>(
+	e: &mut Error,
+	src: Option<impl ErrorSource>,
+	msg: impl FnOnce() -> O,
+) {
+	let trace = e.trace_mut();
+	trace.0.push(StackTraceElement {
+		location: src.and_then(ErrorSource::to_location),
+		desc: msg().into(),
+	});
 }
 
 #[macro_export]

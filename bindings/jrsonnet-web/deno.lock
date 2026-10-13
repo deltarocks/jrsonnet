@@ -1,17 +1,9 @@
 {
   "version": "5",
-  "specifiers": {
-    "jsr:@deno/wasmbuild@0.23.0": "0.23.0"
-  },
-  "jsr": {
-    "@deno/wasmbuild@0.23.0": {
-      "integrity": "aafb0e3ca230cd4590d2d942bc14a8e5a5b133bc6f76bef112771d2d1ba7ba8e"
-    }
-  },
   "workspace": {
     "packageJson": {
       "dependencies": [
-        "npm:@jsr/deno__wasmbuild@0.23",
+        "npm:@dodoland/wasmbuild@0.0.0",
         "npm:@jsr/std__assert@^1.0.19",
         "npm:typescript@^7.0.2"
       ]

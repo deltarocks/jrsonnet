@@ -31,6 +31,7 @@ exp-regex = ["dep:regex", "dep:lru", "dep:rustc-hash"]
 [dependencies]
 jrsonnet-evaluator.workspace = true
 jrsonnet-macros.workspace = true
+jrsonnet-gc.workspace = true
 
 # Used for std.parseJson/std.parseYaml
 serde.workspace = true

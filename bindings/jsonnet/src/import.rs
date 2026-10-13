@@ -15,7 +15,6 @@ use jrsonnet_evaluator::{
 	AsPathLike, ImportResolver, ResolvePath, bail,
 	error::{ErrorKind::*, Result},
 };
-use jrsonnet_gcmodule::Acyclic;
 use jrsonnet_ir::{SourceDirectory, SourceFile, SourcePath};
 
 use crate::VM;
@@ -30,7 +29,6 @@ pub type JsonnetImportCallback = unsafe extern "C" fn(
 ) -> c_int;
 
 /// Resolves imports using callback
-#[derive(Acyclic)]
 pub struct CallbackImportResolver {
 	cb: JsonnetImportCallback,
 	ctx: *mut c_void,

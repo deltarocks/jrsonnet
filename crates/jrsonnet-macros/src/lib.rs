@@ -4,10 +4,11 @@
 use std::string::String;
 
 use proc_macro2::TokenStream;
-use quote::{quote, quote_spanned};
+use quote::{format_ident, quote};
 use syn::{
-	Attribute, DeriveInput, Error, Expr, ExprClosure, FnArg, GenericArgument, Ident, ItemFn,
-	LitStr, Meta, Pat, Path, PathArguments, Result, ReturnType, Token, Type, parenthesized,
+	Attribute, DeriveInput, Error, Expr, FnArg, GenericArgument, GenericParam, Ident, ItemFn,
+	Lifetime, LitStr, Meta, Pat, Path, PathArguments, Result, ReturnType, Token, Type,
+	parenthesized,
 	parse::{Parse, ParseStream},
 	parse_macro_input,
 	punctuated::Punctuated,
@@ -177,6 +178,7 @@ enum ArgInfo {
 	Context,
 	Location,
 	This,
+	Scope,
 }
 
 impl ArgInfo {
@@ -189,6 +191,11 @@ impl ArgInfo {
 			_ => None,
 		};
 		let ty = &arg.ty;
+		if let Type::Reference(r) = ty as &Type
+			&& type_is_path(&r.elem, "Scope").is_some()
+		{
+			return Ok(Self::Scope);
+		}
 		if type_is_path(ty, "Context").is_some() {
 			return Ok(Self::Context);
 		} else if type_is_path(ty, "CallLocation").is_some() {
@@ -253,8 +260,8 @@ impl ArgInfo {
 /// }
 ///
 /// #[builtin]
-/// fn curry_add(a: u32) -> FuncVal {
-///   FuncVal::builtin(curried_add { a })
+/// fn curry_add(a: u32) -> LocalFunc {
+///   LocalFunc::builtin(curried_add { a })
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -316,79 +323,88 @@ fn builtin_inner(attr: BuiltinAttrs, mut fun: ItemFn) -> syn::Result<TokenStream
 				[#name => ParamDefault::exists(#is_option)],
 			})
 		}
-		ArgInfo::Context | ArgInfo::Location | ArgInfo::This => None,
+		ArgInfo::Context | ArgInfo::Location | ArgInfo::This | ArgInfo::Scope => None,
 	});
 
-	let mut id = 0usize;
-	let pass = args
+	let lt: Lifetime = fun
+		.sig
+		.generics
+		.params
 		.iter()
-		.map(|a| match a {
-			ArgInfo::Normal { .. } | ArgInfo::Lazy { .. } => {
-				let cid = id;
-				id += 1;
-				(quote! {#cid}, a)
-			}
-			ArgInfo::Context | ArgInfo::Location | ArgInfo::This => {
-				(quote! {compile_error!("should not use id")}, a)
-			}
+		.find_map(|p| match p {
+			GenericParam::Lifetime(l) => Some(l.lifetime.clone()),
+			_ => None,
 		})
-		.map(|(id, a)| match a {
+		.unwrap_or_else(|| Lifetime::new("'s", proc_macro2::Span::call_site()));
+
+	let mut id = 0usize;
+	let mut bindings = Vec::new();
+	let mut pass = Vec::new();
+	for (i, a) in args.iter().enumerate() {
+		let local = format_ident!("__arg{i}");
+		match a {
 			ArgInfo::Normal {
 				ty,
 				optionality,
 				name,
 				cfg_attrs,
 			} => {
+				let cid = id;
+				id += 1;
 				let name = name.as_ref().map_or("<unnamed>", String::as_str);
 				let eval = quote! {jrsonnet_evaluator::in_description_frame(
 					|| format!("argument <{}> evaluation", #name),
-					|| <#ty as FromUntyped>::from_untyped(value.evaluate()?),
+					|| <#ty as FromUntyped<#lt>>::from_lazy_untyped(s, value.clone()),
 				)?};
 				let value = match optionality {
 					Optionality::Required => quote! {{
-						let value = parsed[#id].as_ref().expect("args shape is checked");
+						let value = parsed[#cid].as_ref().expect("args shape is checked");
 						#eval
-					},},
-					Optionality::Optional => quote! {if let Some(value) = &parsed[#id] {
+					}},
+					Optionality::Optional => quote! {if let Some(value) = &parsed[#cid] {
 						Some(#eval)
 					} else {
 						None
-					},},
-					Optionality::Default(expr) => quote! {if let Some(value) = &parsed[#id] {
+					}},
+					Optionality::Default(expr) => quote! {if let Some(value) = &parsed[#cid] {
 						#eval
 					} else {
 						let v: #ty = #expr;
 						v
-					},},
-					Optionality::TypeDefault => quote! {if let Some(value) = &parsed[#id] {
+					}},
+					Optionality::TypeDefault => quote! {if let Some(value) = &parsed[#cid] {
 						#eval
 					} else {
 						let v: #ty = Default::default();
 						v
-					},},
+					}},
 				};
-				quote! {
+				bindings.push(quote! {
 					#(#cfg_attrs)*
-					#value
-				}
+					let #local = #value;
+				});
+				pass.push(quote! {
+					#(#cfg_attrs)*
+					#local,
+				});
 			}
 			ArgInfo::Lazy { is_option, .. } => {
-				if *is_option {
-					quote! {if let Some(value) = &parsed[#id] {
-						Some(value.clone())
-					} else {
-						None
-					},}
+				let cid = id;
+				id += 1;
+				let value = if *is_option {
+					quote! { parsed[#cid].clone() }
 				} else {
-					quote! {
-						parsed[#id].as_ref().expect("args shape is correct").clone(),
-					}
-				}
+					quote! { parsed[#cid].as_ref().expect("args shape is correct").clone() }
+				};
+				bindings.push(quote! { let #local = #value; });
+				pass.push(quote! { #local, });
 			}
-			ArgInfo::Context => quote! {ctx.clone(),},
-			ArgInfo::Location => quote! {location,},
-			ArgInfo::This => quote! {self,},
-		});
+			ArgInfo::Context => pass.push(quote! {ctx.clone(),}),
+			ArgInfo::Location => pass.push(quote! {location,}),
+			ArgInfo::This => pass.push(quote! {self,}),
+			ArgInfo::Scope => pass.push(quote! {s,}),
+		}
+	}
 
 	let fields = attr.fields.iter().map(|field| {
 		let attrs = &field.attrs;
@@ -402,10 +418,23 @@ fn builtin_inner(attr: BuiltinAttrs, mut fun: ItemFn) -> syn::Result<TokenStream
 
 	let name = &fun.sig.ident;
 	let vis = &fun.vis;
-	let static_derive_copy = if attr.fields.is_empty() {
-		quote! {, Copy, Default}
+	let (derives, gc_attr, static_impl) = if attr.fields.is_empty() {
+		(
+			quote! {Clone, Copy, Default, ::jrsonnet_gc::Trace},
+			quote! {#[gc()]},
+			quote! {
+				impl ::jrsonnet_evaluator::function::builtin::StaticBuiltin for #name {
+					const INSTANCE: &'static &'static dyn ::jrsonnet_evaluator::function::builtin::Builtin =
+						&(&#name {} as &dyn ::jrsonnet_evaluator::function::builtin::Builtin);
+				}
+			},
+		)
 	} else {
-		quote! {}
+		(
+			quote! {::jrsonnet_gc::Trace},
+			quote! {#[gc(drop = deferred)]},
+			quote! {},
+		)
 	};
 
 	Ok(quote! {
@@ -413,17 +442,20 @@ fn builtin_inner(attr: BuiltinAttrs, mut fun: ItemFn) -> syn::Result<TokenStream
 
 		#[doc(hidden)]
 		#[allow(non_camel_case_types)]
-		#[derive(Clone, jrsonnet_gcmodule::Trace #static_derive_copy)]
+		#[derive(#derives)]
+		#gc_attr
 		#vis struct #name {
 			#(#fields)*
 		}
+		#static_impl
 		const _: () = {
 			use ::jrsonnet_evaluator::{
-				State, Val,
+				LocalVal,
 				function::{builtin::Builtin, FunctionSignature, ParamParse, ParamName, ParamDefault, CallLocation},
 				Result, Context, typed::{Typed, FromUntyped, IntoUntypedResult},
-				Span, params, Thunk,
+				params, Thunk,
 			};
+			use ::jrsonnet_gc::Scope;
 			params!(
 				#(#params_desc)*
 			);
@@ -439,9 +471,15 @@ fn builtin_inner(attr: BuiltinAttrs, mut fun: ItemFn) -> syn::Result<TokenStream
 					PARAMS.with(|p| p.clone())
 				}
 				#[allow(unused_variables)]
-				fn call(&self, location: CallLocation<'_>, parsed: &[Option<Thunk<Val>>]) -> Result<Val> {
+				fn call<#lt>(
+					&self,
+					s: &mut Scope<#lt>,
+					location: CallLocation<'_>,
+					parsed: &[Option<Thunk<#lt>>],
+				) -> Result<LocalVal<#lt>> {
+					#(#bindings)*
 					let result: #result = #name(#(#pass)*);
-					<_ as IntoUntypedResult>::into_untyped_result(result)
+					<_ as IntoUntypedResult>::into_untyped_result(result, s)
 				}
 				fn as_any(&self) -> &dyn ::std::any::Any {
 					self
@@ -553,7 +591,7 @@ impl FormatInput {
 		if is_format_str(&format.value()) {
 			let args = self.arguments;
 			quote! {
-				::jrsonnet_evaluator::IStr::from(format!(#format #(, #args)*))
+				::core::convert::From::from(format!(#format #(, #args)*))
 			}
 		} else {
 			if let Some(first) = self.arguments.first() {
@@ -564,7 +602,7 @@ impl FormatInput {
 				.into_compile_error();
 			}
 			quote! {
-				::jrsonnet_evaluator::IStr::from(#format)
+				::core::convert::From::from(#format)
 			}
 		}
 	}
@@ -579,35 +617,4 @@ impl FormatInput {
 pub fn format_istr(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 	let input = parse_macro_input!(input as FormatInput);
 	input.expand().into()
-}
-
-/// Create `Thunk` value using closure syntax.
-///
-/// ```jsonnet
-/// Thunk!(move || evaluaate(ctx, expr))
-/// ```
-#[proc_macro]
-#[allow(non_snake_case)]
-pub fn Thunk(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-	let input = parse_macro_input!(input as ExprClosure);
-
-	let span = input.inputs.span();
-	let move_check = input.capture.is_none().then(|| {
-		quote_spanned! {span => {
-			compile_error!("Thunk! needs to be called with move closure");
-		}}
-	});
-
-	let (env, closure, args) = syn_dissect_closure::split_env(input);
-
-	let trace_check = args.iter().map(|el| {
-		let span = el.span();
-		quote_spanned! {span => ::jrsonnet_evaluator::gc::assert_trace(&#el);}
-	});
-
-	quote! {{
-		#move_check
-		#(#trace_check)*
-		::jrsonnet_evaluator::Thunk::new(::jrsonnet_evaluator::val::MemoizedClosureThunk::new(#env, #closure))
-	}}.into()
 }

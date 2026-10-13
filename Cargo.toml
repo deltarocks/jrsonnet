@@ -28,7 +28,6 @@ jrsonnet-macros = { path = "./crates/jrsonnet-macros", version = "0.5.0-pre99" }
 jrsonnet-ir = { path = "./crates/jrsonnet-ir", version = "0.5.0-pre99" }
 jrsonnet-ir-parser = { path = "./crates/jrsonnet-ir-parser", version = "0.5.0-pre99" }
 jrsonnet-rowan-parser = { path = "./crates/jrsonnet-rowan-parser", version = "0.5.0-pre99" }
-jrsonnet-interner = { path = "./crates/jrsonnet-interner", version = "0.5.0-pre99" }
 jrsonnet-stdlib = { path = "./crates/jrsonnet-stdlib", version = "0.5.0-pre99" }
 jrsonnet-cli = { path = "./crates/jrsonnet-cli", version = "0.5.0-pre99" }
 jrsonnet-types = { path = "./crates/jrsonnet-types", version = "0.5.0-pre99" }
@@ -58,7 +57,7 @@ mmtk = { version = "=0.33.0", default-features = false }
 # Parsing, manifestification is implemented manually everywhere
 serde = "1.0.228"
 serde_json = "1.0.149"
-serde-saphyr = { version = "2.0.0", default-features = false, features = [
+serde-saphyr = { version = "2.1.0", default-features = false, features = [
   "deserialize",
 ] }
 
@@ -88,6 +87,7 @@ hex = "0.4.3"
 # First (and fast one) is based on peg, second is based on rowan.
 peg = "0.8.5"
 logos = "0.16.1"
+bumpalo = { version = "3.20.3", features = ["collections"] }
 ungrammar = "1.16.1"
 rowan = "0.17.0"
 
@@ -96,7 +96,9 @@ indoc = "2.0"
 tempfile = "3.24"
 pathdiff = "0.2.3"
 hashbrown = "0.17.0"
-allocator-api2 = { version = "0.2.21", default-features = false, features = ["alloc"] }
+allocator-api2 = { version = "0.2.21", default-features = false, features = [
+  "alloc",
+] }
 static_assertions = "1.1"
 rustc-hash = "2.1"
 num-bigint = "0.5.1"
@@ -113,7 +115,7 @@ rstest = "0.28"
 
 regex = "1.12"
 lru = "0.19.0"
-
+ 
 syn-dissect-closure = "0.2.1"
 
 # Tests/benchmarks
@@ -124,7 +126,7 @@ strip-ansi-escapes = "0.2.1"
 nix = { version = "0.31", features = ["process"] }
 
 # Web
-wasm-bindgen = "=0.2.108"
+wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4.56"
 js-sys = "0.3.85"
 console_error_panic_hook = "0.1"
@@ -202,6 +204,9 @@ codegen-units = 1
 debug = 0
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+stacker = { path = "../stacker" }
 
 [profile.releasedebug]
 inherits = "release"

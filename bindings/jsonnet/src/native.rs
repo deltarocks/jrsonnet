@@ -4,11 +4,11 @@ use std::{
 };
 
 use jrsonnet_evaluator::{
-	IStr, Val,
+	Func, Val,
 	error::{Error, ErrorKind},
-	function::builtin::{NativeCallback, NativeCallbackHandler},
-	typed::FromUntyped as _,
+	function::builtin::NativeCallbackHandler,
 };
+use jrsonnet_gc::IStr;
 
 use crate::VM;
 
@@ -28,27 +28,24 @@ type JsonnetNativeCallback = unsafe extern "C" fn(
 	success: *mut c_int,
 ) -> *mut Val;
 
-#[derive(jrsonnet_gcmodule::Trace)]
 struct JsonnetNativeCallbackHandler {
-	#[trace(skip)]
 	ctx: *const c_void,
-	#[trace(skip)]
 	cb: JsonnetNativeCallback,
 }
 impl NativeCallbackHandler for JsonnetNativeCallbackHandler {
 	fn call(&self, args: &[Val]) -> Result<Val, Error> {
-		let mut n_args = Vec::new();
-		for a in args {
-			n_args.push(Some(Box::new(a.clone())));
-		}
-		n_args.push(None);
+		let mut n_args = args
+			.iter()
+			.map(std::ptr::from_ref)
+			.collect::<Vec<*const Val>>();
+		n_args.push(std::ptr::null());
 		let mut success = 1;
-		let v = unsafe { (self.cb)(self.ctx, n_args.as_ptr().cast(), &raw mut success) };
+		let v = unsafe { (self.cb)(self.ctx, n_args.as_ptr(), &raw mut success) };
 		let v = unsafe { *Box::from_raw(v) };
 		if success == 1 {
 			Ok(v)
 		} else {
-			let e = IStr::from_untyped(v).expect("error msg should be a string");
+			let e: IStr = v.as_str().expect("error msg should be a string").clone();
 			Err(ErrorKind::RuntimeError(e).into())
 		}
 	}
@@ -92,7 +89,6 @@ pub unsafe extern "C" fn jsonnet_native_callback(
 		.expect("only stdlib context initializer supported")
 		.add_native(
 			name,
-			#[allow(deprecated)]
-			NativeCallback::new(params, JsonnetNativeCallbackHandler { ctx, cb }),
+			Func::native(params, JsonnetNativeCallbackHandler { ctx, cb }),
 		);
 }

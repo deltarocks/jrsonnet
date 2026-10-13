@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 
 use jrsonnet_evaluator::{
-	Error, IStr, ObjValue, Result, ResultExt, Val, bail, ensure_sufficient_stack,
+	Error, LocalObj, LocalVal, Result, ResultExt, bail, ensure_sufficient_stack,
 	in_description_frame,
 	manifest::{ManifestFormat, escape_string_json_buf},
-	val::ArrValue,
+	val::LocalArr,
 };
+use jrsonnet_gc::{IStr, Scope, scope};
 
 pub struct TomlFormat<'s> {
 	/// Padding before fields, i.e
@@ -69,27 +70,28 @@ fn escape_key_toml_buf(key: &str, buf: &mut String) {
 	}
 }
 
-fn is_section(val: &Val) -> Result<bool> {
+fn is_section<'s>(s: &mut Scope<'s>, val: &LocalVal<'s>) -> Result<bool> {
 	Ok(match val {
-		Val::Arr(a) => {
+		LocalVal::Arr(a) => {
 			if a.is_empty() {
 				return Ok(false);
 			}
-			for e in a.iter() {
-				let e = e?;
-				if !matches!(e, Val::Obj(_)) {
+			for i in 0..a.len32() {
+				scope!(let c, s);
+				if !matches!(a.get32(c, i)?, Some(LocalVal::Obj(_))) {
 					return Ok(false);
 				}
 			}
 			true
 		}
-		Val::Obj(_) => true,
+		LocalVal::Obj(_) => true,
 		_ => false,
 	})
 }
 
-fn manifest_value(
-	val: &Val,
+fn manifest_value<'s>(
+	s: &mut Scope<'s>,
+	val: &LocalVal<'s>,
 	inline: bool,
 	buf: &mut String,
 	cur_padding: &str,
@@ -97,21 +99,25 @@ fn manifest_value(
 ) -> Result<()> {
 	use std::fmt::Write;
 	match val {
-		Val::Bool(true) => buf.push_str("true"),
-		Val::Bool(false) => buf.push_str("false"),
-		Val::Str(s) => {
-			escape_string_json_buf(&s.clone().into_flat(), buf);
+		LocalVal::Bool(true) => buf.push_str("true"),
+		LocalVal::Bool(false) => buf.push_str("false"),
+		LocalVal::Str(str) => {
+			escape_string_json_buf(&str.clone().into_flat(), buf);
 		}
-		Val::Num(n) => write!(buf, "{n}").unwrap(),
+		LocalVal::Num(n) => write!(buf, "{n}").unwrap(),
 		#[cfg(feature = "exp-bigint")]
-		Val::BigInt(n) => write!(buf, "{n}").unwrap(),
-		Val::Arr(a) => ensure_sufficient_stack(|| {
+		LocalVal::BigInt(n) => write!(buf, "{}", n.0).unwrap(),
+		LocalVal::Arr(a) => ensure_sufficient_stack(|| {
 			buf.push('[');
 
 			let mut had_items = false;
-			for (i, e) in a.iter().enumerate() {
+			for i in 0..a.len32() {
 				had_items = true;
-				let e = e.with_description(|| format!("elem <{i}> evaluation"))?;
+				scope!(let c, s);
+				let e = a
+					.get32(c, i)
+					.with_description(|| format!("elem <{i}> evaluation"))?
+					.expect("in bounds");
 
 				if i != 0 {
 					buf.push(',');
@@ -126,7 +132,7 @@ fn manifest_value(
 
 				in_description_frame(
 					|| format!("elem <{i}> manifestification"),
-					|| manifest_value(&e, true, buf, "", options),
+					|| manifest_value(c, &e, true, buf, "", options),
 				)?;
 			}
 
@@ -140,20 +146,26 @@ fn manifest_value(
 			buf.push(']');
 			Ok::<_, Error>(())
 		})?,
-		Val::Obj(o) => ensure_sufficient_stack(|| {
-			o.run_assertions()?;
+		LocalVal::Obj(o) => ensure_sufficient_stack(|| {
+			o.run_assertions(s)?;
 			buf.push('{');
 
 			let mut had_fields = false;
-			for (i, (k, v)) in o
-				.iter(
+			for (i, k) in o
+				.fields(
+					s,
 					#[cfg(feature = "exp-preserve-order")]
 					options.preserve_order,
 				)
+				.into_iter()
 				.enumerate()
 			{
 				had_fields = true;
-				let v = v.with_description(|| format!("field <{k}> evaluation"))?;
+				scope!(let c, s);
+				let v = o
+					.get(c, k.clone())
+					.with_description(|| format!("field <{k}> evaluation"))?
+					.expect("iterating over keys, field exists");
 
 				if i != 0 {
 					buf.push(',');
@@ -164,7 +176,7 @@ fn manifest_value(
 				buf.push_str(" = ");
 				in_description_frame(
 					|| format!("field <{k}> manifestification"),
-					|| manifest_value(&v, true, buf, "", options),
+					|| manifest_value(c, &v, true, buf, "", options),
 				)?;
 			}
 
@@ -175,18 +187,19 @@ fn manifest_value(
 			buf.push('}');
 			Ok::<_, Error>(())
 		})?,
-		Val::Null => {
+		LocalVal::Null => {
 			bail!("tried to manifest null")
 		}
-		Val::Func(_) => {
+		LocalVal::Func(_) => {
 			bail!("tried to manifest function")
 		}
 	}
 	Ok(())
 }
 
-fn manifest_table_internal(
-	obj: &ObjValue,
+fn manifest_table_internal<'s>(
+	s: &mut Scope<'s>,
+	obj: LocalObj<'s>,
 	path: &mut Vec<IStr>,
 	buf: &mut String,
 	cur_padding: &mut String,
@@ -194,12 +207,16 @@ fn manifest_table_internal(
 ) -> Result<()> {
 	let mut sections = Vec::new();
 	let mut first = true;
-	for (key, value) in obj.iter(
+	for key in obj.fields(
+		s,
 		#[cfg(feature = "exp-preserve-order")]
 		options.preserve_order,
 	) {
-		let value = value.with_description(|| format!("field <{key}> evaluation"))?;
-		if is_section(&value)? {
+		let value = obj
+			.get(s, key.clone())
+			.with_description(|| format!("field <{key}> evaluation"))?
+			.expect("iterating over keys, field exists");
+		if is_section(s, &value)? {
 			sections.push((key, value));
 		} else {
 			if !first {
@@ -211,7 +228,7 @@ fn manifest_table_internal(
 			buf.push_str(" = ");
 			in_description_frame(
 				|| format!("table <{key}> manifestification"),
-				|| manifest_value(&value, false, buf, cur_padding, options),
+				|| manifest_value(s, &value, false, buf, cur_padding, options),
 			)?;
 		}
 	}
@@ -225,8 +242,10 @@ fn manifest_table_internal(
 			in_description_frame(
 				|| format!("section <{k}> manifestification"),
 				|| match v {
-					Val::Obj(obj) => manifest_table(&obj, path, buf, cur_padding, options),
-					Val::Arr(arr) => manifest_table_array(&arr, path, buf, cur_padding, options),
+					LocalVal::Obj(obj) => manifest_table(s, obj, path, buf, cur_padding, options),
+					LocalVal::Arr(arr) => {
+						manifest_table_array(s, arr, path, buf, cur_padding, options)
+					}
 					_ => unreachable!("iterating over sections"),
 				},
 			)
@@ -236,23 +255,16 @@ fn manifest_table_internal(
 	Ok(())
 }
 
-fn manifest_table(
-	obj: &ObjValue,
+fn manifest_table<'s>(
+	s: &mut Scope<'s>,
+	obj: LocalObj<'s>,
 	path: &mut Vec<IStr>,
 	buf: &mut String,
 	cur_padding: &mut String,
 	options: &TomlFormat<'_>,
 ) -> Result<()> {
-	if options.skip_empty_sections
-		&& !obj.is_empty()
-		&& obj
-			.iter(
-				#[cfg(feature = "exp-preserve-order")]
-				false,
-			)
-			.try_fold(true, |c, (_, v)| Ok(c && is_section(&v?)?) as Result<bool>)?
-	{
-		manifest_table_internal(obj, path, buf, cur_padding, options)?;
+	if options.skip_empty_sections && !obj.is_empty(s) && all_sections(s, obj)? {
+		manifest_table_internal(s, obj, path, buf, cur_padding, options)?;
 		return Ok(());
 	}
 	buf.push_str(cur_padding);
@@ -264,18 +276,33 @@ fn manifest_table(
 		escape_key_toml_buf(k, buf);
 	}
 	buf.push(']');
-	if obj.is_empty() {
+	if obj.is_empty(s) {
 		return Ok(());
 	}
 	buf.push('\n');
 	let prev_len = cur_padding.len();
 	cur_padding.push_str(&options.padding);
-	manifest_table_internal(obj, path, buf, cur_padding, options)?;
+	manifest_table_internal(s, obj, path, buf, cur_padding, options)?;
 	cur_padding.truncate(prev_len);
 	Ok(())
 }
-fn manifest_table_array(
-	arr: &ArrValue,
+fn all_sections<'s>(s: &mut Scope<'s>, obj: LocalObj<'s>) -> Result<bool> {
+	for key in obj.fields(
+		s,
+		#[cfg(feature = "exp-preserve-order")]
+		false,
+	) {
+		scope!(let c, s);
+		let v = obj.get(c, key)?.expect("iterating over keys, field exists");
+		if !is_section(c, &v)? {
+			return Ok(false);
+		}
+	}
+	Ok(true)
+}
+fn manifest_table_array<'s>(
+	s: &mut Scope<'s>,
+	arr: LocalArr<'s>,
 	path: &mut Vec<IStr>,
 	buf: &mut String,
 	cur_padding: &mut String,
@@ -295,27 +322,37 @@ fn manifest_table_array(
 	}
 	let prev_len = cur_padding.len();
 	cur_padding.push_str(&options.padding);
-	for (i, e) in arr.iter().enumerate() {
-		let obj = e.expect("already tested").as_obj().expect("already tested");
+	for i in 0..arr.len32() {
+		let obj = arr
+			.get32(s, i)
+			.expect("already tested")
+			.expect("in bounds")
+			.as_obj()
+			.expect("already tested");
 		if i != 0 {
 			buf.push_str("\n\n");
 		}
 		buf.push_str(&formatted_path);
-		if obj.is_empty() {
+		if obj.is_empty(s) {
 			continue;
 		}
 		buf.push('\n');
-		manifest_table_internal(&obj, path, buf, cur_padding, options)?;
+		manifest_table_internal(s, obj, path, buf, cur_padding, options)?;
 	}
 	cur_padding.truncate(prev_len);
 	Ok(())
 }
 
 impl ManifestFormat for TomlFormat<'_> {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> jrsonnet_evaluator::Result<()> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> jrsonnet_evaluator::Result<()> {
 		match val {
-			Val::Obj(obj) => {
-				manifest_table_internal(obj, &mut Vec::new(), buf, &mut String::new(), self)
+			LocalVal::Obj(obj) => {
+				manifest_table_internal(s, *obj, &mut Vec::new(), buf, &mut String::new(), self)
 			}
 			_ => bail!("toml body should be object"),
 		}

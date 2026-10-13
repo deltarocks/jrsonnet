@@ -15,7 +15,7 @@
 //! ```
 
 use drop_bomb::DropBomb;
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::{IStr, Leaf};
 use jrsonnet_ir::{
 	ArgsDesc, AssertExpr, AssertStmt, BinaryOp, BinaryOpType, BindSpec, CompSpec, Destruct, Expr,
 	ExprParams, FieldName, ForSpecData, IdentityKind, IfElse, IfSpecData, ImportKind, NumValue,
@@ -80,7 +80,7 @@ impl AnalysisResult {
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Acyclic)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Leaf)]
 pub struct LocalId(pub u32);
 
 impl LocalId {
@@ -92,7 +92,7 @@ impl LocalId {
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Acyclic)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Leaf)]
 pub enum LSlot {
 	/// Enclosing frame locals (sibling letrec, params, etc.).
 	Local(LocalSlot),
@@ -100,7 +100,7 @@ pub enum LSlot {
 	Capture(CaptureSlot),
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct ClosureShape {
 	pub captures: Box<[LSlot]>,
 	pub n_locals: u16,
@@ -218,14 +218,14 @@ pub enum LExpr {
 	BadLocal(&'static str),
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LLocalExpr {
 	pub frame_shape: ClosureShape,
 	pub binds: Vec<LBind>,
 	pub body: ExprId,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LFunction {
 	pub name: Option<IStr>,
 	pub params: Vec<LParam>,
@@ -235,7 +235,7 @@ pub struct LFunction {
 	pub body: ExprId,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LParam {
 	pub name: Option<IStr>,
 	pub destruct: LDestruct,
@@ -243,19 +243,19 @@ pub struct LParam {
 	pub default: Option<(ClosureShape, ExprId)>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LBind {
 	pub destruct: LDestruct,
 	pub value_shape: ClosureShape,
 	pub value: ExprId,
 }
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Leaf)]
 pub struct CaptureSlot(pub(crate) u16);
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Leaf)]
 pub struct LocalSlot(pub(crate) u16);
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LDestruct {
 	Full(LocalSlot),
 	#[cfg(feature = "exp-destruct")]
@@ -273,13 +273,13 @@ pub enum LDestruct {
 	},
 }
 
-#[derive(Debug, Clone, Copy, Acyclic)]
+#[derive(Debug, Clone, Copy, Leaf)]
 pub enum LDestructRest {
 	Keep(LocalSlot),
 	Drop,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LDestructField {
 	pub name: IStr,
 	pub into: Option<LDestruct>,
@@ -327,7 +327,7 @@ impl LDestruct {
 	}
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LSliceExpr {
 	pub value: ExprId,
 	pub start: Option<ExprId>,
@@ -335,20 +335,20 @@ pub struct LSliceExpr {
 	pub step: Option<ExprId>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LArgsDesc {
 	pub unnamed: Vec<ExprId>,
 	pub names: Vec<IStr>,
 	pub values: Vec<ExprId>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LAssertStmt {
 	pub cond: Spanned<ExprId>,
 	pub message: Option<ExprId>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LIndexPart {
 	pub span: SourceSpan,
 	pub value: ExprId,
@@ -356,14 +356,14 @@ pub struct LIndexPart {
 	pub null_coaelse: bool,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LObjBody {
-	MemberList(LObjMembers),
+	MemberList(Box<LObjMembers>),
 	StaticMembers(Box<LObjStaticMembers>),
 	ObjComp(Box<LObjComp>),
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjMembers {
 	pub frame_shape: ClosureShape,
 	/// If current object identity (`super`/`this`/`$`) is used, `this` should
@@ -379,7 +379,7 @@ pub struct LObjMembers {
 	pub fields: Vec<LFieldMember>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjStaticMembers {
 	pub frame_shape: ClosureShape,
 	pub this: Option<LocalSlot>,
@@ -393,7 +393,7 @@ pub struct LObjStaticMembers {
 	pub bindings: Vec<(ClosureShape, ExprId)>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjComp {
 	pub frame_shape: ClosureShape,
 	pub this: Option<LocalSlot>,
@@ -405,30 +405,30 @@ pub struct LObjComp {
 	pub compspecs: Vec<LCompSpec>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LFieldMember {
 	pub name: LFieldName,
 	pub plus: bool,
 	pub visibility: Visibility,
-	pub value: Rc<(ClosureShape, LExpr)>,
+	pub value: (ClosureShape, ExprId),
 }
 
-#[derive(Debug, Acyclic)]
-pub struct LClosure<T: Acyclic> {
+#[derive(Debug, Leaf)]
+pub struct LClosure<T> {
 	pub shape: ClosureShape,
 	pub value: T,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjAsserts {
 	pub shape: ClosureShape,
 	pub asserts: Vec<LAssertStmt>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LFieldName {
 	Fixed(IStr),
-	Dyn(LExpr),
+	Dyn(ExprId),
 }
 impl LFieldName {
 	fn function_name(&self) -> Option<IStr> {
@@ -439,14 +439,14 @@ impl LFieldName {
 	}
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LArrComp {
 	pub value_shape: ClosureShape,
-	pub value: Rc<LExpr>,
+	pub value: ExprId,
 	pub compspecs: Vec<LCompSpec>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LCompSpec {
 	If(ExprId),
 	For {
@@ -878,13 +878,13 @@ impl Closures {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum DiagLevel {
 	Error,
 	Warning,
 }
 
-#[derive(Debug, Clone, Acyclic)]
+#[derive(Debug, Clone, Leaf)]
 pub struct Diagnostic {
 	pub level: DiagLevel,
 	pub message: String,

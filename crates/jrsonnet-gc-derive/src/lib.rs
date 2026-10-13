@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -170,6 +170,7 @@ struct TypeAttrs {
 	rooted_derive: Vec<Path>,
 	krate: Option<Path>,
 	leaves: Vec<Ident>,
+	rooted_names: Vec<(Ident, Ident)>,
 }
 
 fn parse_type_attrs(attrs: &[Attribute]) -> Result<TypeAttrs> {
@@ -211,6 +212,12 @@ fn parse_type_attrs(attrs: &[Attribute]) -> Result<TypeAttrs> {
 					out.leaves.push(m.path.require_ident()?.clone());
 					Ok(())
 				})?;
+			} else if meta.path.is_ident("rooted_names") {
+				meta.parse_nested_meta(|m| {
+					let heap = m.path.require_ident()?.clone();
+					out.rooted_names.push((heap, m.value()?.parse()?));
+					Ok(())
+				})?;
 			} else {
 				return Err(meta.error("unknown gc attribute"));
 			}
@@ -249,6 +256,7 @@ struct Ctx {
 	params: HashSet<Ident>,
 	lt: Lifetime,
 	leaves: HashSet<String>,
+	rooted_names: HashMap<String, Ident>,
 }
 
 fn mentions_ident(ty: &Type, ident: &Ident) -> bool {
@@ -445,9 +453,14 @@ impl Ctx {
 					_ => {
 						let mut path = path.clone();
 						let seg = path.segments.last_mut().expect("nonempty");
-						seg.ident = heap_stripped(&name).map_or_else(
-							|| format_ident!("{}Rooted", seg.ident),
-							|rest| Ident::new(rest, seg.ident.span()),
+						seg.ident = self.rooted_names.get(&name).map_or_else(
+							|| {
+								heap_stripped(&name).map_or_else(
+									|| format_ident!("{}Rooted", seg.ident),
+									|rest| Ident::new(rest, seg.ident.span()),
+								)
+							},
+							Clone::clone,
 						);
 						let args = type_args(&seg.arguments)
 							.into_iter()
@@ -590,19 +603,18 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 		params,
 		lt: lt.clone(),
 		leaves: attrs.leaves.iter().map(ToString::to_string).collect(),
+		rooted_names: attrs
+			.rooted_names
+			.iter()
+			.map(|(heap, rooted)| (heap.to_string(), rooted.clone()))
+			.collect(),
 	};
 	let name = &input.ident;
 	let vis = &input.vis;
 	let name_str = name.to_string();
 	let rooted_name = match (heap_stripped(&name_str), &attrs.rooted) {
-		(Some(rest), Some(r)) if r != rest => {
-			return Err(Error::new_spanned(
-				r,
-				format!("heap type `{name}` must use rooted name `{rest}`"),
-			));
-		}
-		(Some(rest), _) => Ident::new(rest, name.span()),
-		(None, Some(r)) => r.clone(),
+		(_, Some(r)) => r.clone(),
+		(Some(rest), None) => Ident::new(rest, name.span()),
 		(None, None) => format_ident!("{}Rooted", name),
 	};
 

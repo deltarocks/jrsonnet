@@ -1,10 +1,10 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::RefCell};
 
-use jrsonnet_interner::{IBytes, IStr};
+use jrsonnet_gc::{IBytes, IStr, Scope, scope};
 use jrsonnet_ir::NumValue;
 use serde::{
-	Deserialize, Serialize, Serializer,
-	de::{self, Visitor},
+	Serialize, Serializer,
+	de::{self, DeserializeSeed, Visitor},
 	ser::{
 		Error, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
 		SerializeTupleStruct, SerializeTupleVariant,
@@ -12,15 +12,21 @@ use serde::{
 };
 
 use crate::{
-	Error as JrError, ObjValue, ObjValueBuilder, Result, Val, error, in_description_frame,
+	Error as JrError, LocalObj, LocalObjBuilder, LocalVal, Result, arr::LocalArr, error,
+	in_description_frame,
 };
 
-impl<'de> Deserialize<'de> for Val {
-	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+pub struct ValSeed<'a, 's>(pub &'a mut Scope<'s>);
+
+impl<'de, 's> DeserializeSeed<'de> for ValSeed<'_, 's> {
+	type Value = LocalVal<'s>;
+
+	#[allow(clippy::too_many_lines)]
+	fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
 	where
 		D: serde::Deserializer<'de>,
 	{
-		struct ValVisitor;
+		struct ValVisitor<'a, 's>(&'a mut Scope<'s>);
 
 		// macro_rules! visit_num {
 		// 	($($method:ident => $ty:ty),* $(,)?) => {$(
@@ -28,25 +34,25 @@ impl<'de> Deserialize<'de> for Val {
 		// 		where
 		// 			E: serde::de::Error,
 		// 		{
-		// 			Ok(Val::Num(f64::from(v)))
+		// 			Ok(LocalVal::Num(f64::from(v)))
 		// 		}
 		// 	)*};
 		// }
 
-		impl<'de> Visitor<'de> for ValVisitor {
-			type Value = Val;
+		impl<'de, 's> Visitor<'de> for ValVisitor<'_, 's> {
+			type Value = LocalVal<'s>;
 
 			fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
 			where
 				E: de::Error,
 			{
-				Ok(Val::Bool(v))
+				Ok(LocalVal::Bool(v))
 			}
 			fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
 			where
 				E: de::Error,
 			{
-				Ok(Val::Num(NumValue::new(v).ok_or_else(|| {
+				Ok(LocalVal::Num(NumValue::new(v).ok_or_else(|| {
 					E::custom("only finite numbers are supported")
 				})?))
 			}
@@ -54,7 +60,7 @@ impl<'de> Deserialize<'de> for Val {
 			where
 				E: de::Error,
 			{
-				Ok(Val::string(v))
+				Ok(LocalVal::string(v))
 			}
 
 			// visit_num! {
@@ -73,7 +79,7 @@ impl<'de> Deserialize<'de> for Val {
 					clippy::cast_precision_loss,
 					reason = "this is how it works with stdlib functions"
 				)]
-				Ok(Val::Num(NumValue::new(v as f64).expect("no overflow")))
+				Ok(LocalVal::Num(NumValue::new(v as f64).expect("no overflow")))
 			}
 			fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
 			where
@@ -83,21 +89,21 @@ impl<'de> Deserialize<'de> for Val {
 					clippy::cast_precision_loss,
 					reason = "this is how it works with stdlib functions"
 				)]
-				Ok(Val::Num(NumValue::new(v as f64).expect("no overflow")))
+				Ok(LocalVal::Num(NumValue::new(v as f64).expect("no overflow")))
 			}
 
 			fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
 			where
 				E: de::Error,
 			{
-				Ok(Val::arr(IBytes::from(v)))
+				Ok(LocalVal::Arr(LocalArr::new(self.0, IBytes::from(v))))
 			}
 
 			fn visit_none<E>(self) -> Result<Self::Value, E>
 			where
 				E: de::Error,
 			{
-				Ok(Val::Null)
+				Ok(LocalVal::Null)
 			}
 			fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
 			where
@@ -110,7 +116,7 @@ impl<'de> Deserialize<'de> for Val {
 			where
 				E: de::Error,
 			{
-				Ok(Val::Null)
+				Ok(LocalVal::Null)
 			}
 
 			fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
@@ -126,11 +132,11 @@ impl<'de> Deserialize<'de> for Val {
 			{
 				let mut out = seq.size_hint().map_or_else(Vec::new, Vec::with_capacity);
 
-				while let Some(val) = seq.next_element::<Val>()? {
+				while let Some(val) = seq.next_element_seed(ValSeed(&mut *self.0))? {
 					out.push(val);
 				}
 
-				Ok(Val::arr(out))
+				Ok(LocalVal::Arr(LocalArr::eager(self.0, out)))
 			}
 
 			fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -139,34 +145,66 @@ impl<'de> Deserialize<'de> for Val {
 			{
 				let mut out = map
 					.size_hint()
-					.map_or_else(ObjValueBuilder::new, ObjValueBuilder::with_capacity);
+					.map_or_else(LocalObjBuilder::new, LocalObjBuilder::with_capacity);
 
-				while let Some((k, v)) = map.next_entry::<Cow<'de, str>, Val>()? {
+				while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+					let v = map.next_value_seed(ValSeed(&mut *self.0))?;
 					// Jsonnet ignores duplicate keys
 					out.field(k).value(v);
 				}
 
-				Ok(Val::Obj(out.build()))
+				Ok(LocalVal::Obj(out.build(self.0)))
 			}
 
 			fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 				write!(formatter, "any valid jsonnet value")
 			}
 		}
-		deserializer.deserialize_any(ValVisitor)
+		deserializer.deserialize_any(ValVisitor(self.0))
 	}
 }
 
-impl Serialize for Val {
+pub struct SerializeVal<'a, 'b, 's> {
+	scope: &'a RefCell<&'b mut Scope<'s>>,
+	val: &'a LocalVal<'s>,
+}
+
+impl<'s> LocalVal<'s> {
+	pub fn serialize_with<S: Serializer>(
+		&self,
+		s: &mut Scope<'s>,
+		serializer: S,
+	) -> Result<S::Ok, S::Error> {
+		let scope = RefCell::new(s);
+		SerializeVal {
+			scope: &scope,
+			val: self,
+		}
+		.serialize(serializer)
+	}
+}
+
+fn serialize_nested<'s, T, E>(
+	s: &mut Scope<'s>,
+	val: &LocalVal<'s>,
+	f: impl FnOnce(&SerializeVal<'_, '_, 's>) -> Result<T, E>,
+) -> Result<T, E> {
+	let scope = RefCell::new(s);
+	f(&SerializeVal { scope: &scope, val })
+}
+
+impl Serialize for SerializeVal<'_, '_, '_> {
 	fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
 	where
 		S: serde::Serializer,
 	{
-		match self {
-			Self::Bool(v) => serializer.serialize_bool(*v),
-			Self::Null => serializer.serialize_none(),
-			Self::Str(s) => serializer.serialize_str(&s.clone().into_flat()),
-			Self::Num(n) => {
+		let mut scope = self.scope.borrow_mut();
+		let s: &mut Scope<'_> = &mut scope;
+		match self.val {
+			LocalVal::Bool(v) => serializer.serialize_bool(*v),
+			LocalVal::Null => serializer.serialize_none(),
+			LocalVal::Str(s) => serializer.serialize_str(&s.clone().into_flat()),
+			LocalVal::Num(n) => {
 				let n = n.get();
 				if n.fract() == 0.0 {
 					#[expect(
@@ -180,16 +218,17 @@ impl Serialize for Val {
 				}
 			}
 			#[cfg(feature = "exp-bigint")]
-			Self::BigInt(b) => b.serialize(serializer),
-			Self::Arr(arr) => {
+			LocalVal::BigInt(b) => b.0.serialize(serializer),
+			LocalVal::Arr(arr) => {
 				let mut seq = serializer.serialize_seq(Some(arr.len()))?;
-				for (i, element) in arr.iter().enumerate() {
+				for i in 0..arr.len32() {
 					let mut serde_error = None;
+					scope!(let c, s);
 					in_description_frame(
 						|| format!("array index [{i}]"),
 						|| {
-							let e = element?;
-							if let Err(e) = seq.serialize_element(&e) {
+							let e = arr.get32(c, i)?.expect("in bounds");
+							if let Err(e) = serialize_nested(c, &e, |e| seq.serialize_element(e)) {
 								serde_error = Some(e);
 							}
 							Ok(())
@@ -202,19 +241,25 @@ impl Serialize for Val {
 				}
 				seq.end()
 			}
-			Self::Obj(obj) => {
-				let mut map = serializer.serialize_map(Some(obj.len32() as usize))?;
-				for (field, value) in obj.iter(
+			LocalVal::Obj(obj) => {
+				let mut map = serializer.serialize_map(Some(obj.len32(s) as usize))?;
+				for field in obj.fields(
+					s,
 					#[cfg(feature = "exp-preserve-order")]
 					true,
 				) {
 					let mut serde_error = None;
 					// TODO: rewrite using try{} after stabilization
+					scope!(let c, s);
 					in_description_frame(
 						|| format!("object field {field:?}"),
 						|| {
-							let v = value?;
-							if let Err(e) = map.serialize_entry(field.as_str(), &v) {
+							let v = obj
+								.get(c, field.clone())?
+								.expect("iterating over keys, field exists");
+							if let Err(e) =
+								serialize_nested(c, &v, |v| map.serialize_entry(field.as_str(), v))
+							{
 								serde_error = Some(e);
 							}
 							Ok(())
@@ -227,61 +272,69 @@ impl Serialize for Val {
 				}
 				map.end()
 			}
-			Self::Func(_) => Err(S::Error::custom("tried to manifest function")),
+			LocalVal::Func(_) => Err(S::Error::custom("tried to manifest function")),
 		}
 	}
 }
 
-struct IntoVecValSerializer {
+struct IntoVecValSerializer<'a, 's> {
+	s: &'a mut Scope<'s>,
 	variant: Option<IStr>,
-	data: Vec<Val>,
+	data: Vec<LocalVal<'s>>,
 }
-impl IntoVecValSerializer {
-	fn new() -> Self {
+impl<'a, 's> IntoVecValSerializer<'a, 's> {
+	fn new(s: &'a mut Scope<'s>) -> Self {
 		Self {
+			s,
 			variant: None,
 			data: Vec::new(),
 		}
 	}
-	fn with_capacity(capacity: usize) -> Self {
+	fn with_capacity(s: &'a mut Scope<'s>, capacity: usize) -> Self {
 		Self {
+			s,
 			variant: None,
 			data: Vec::with_capacity(capacity),
 		}
 	}
-	fn variant_with_capacity(variant: impl Into<IStr>, capacity: usize) -> Self {
+	fn variant_with_capacity(
+		s: &'a mut Scope<'s>,
+		variant: impl Into<IStr>,
+		capacity: usize,
+	) -> Self {
 		Self {
+			s,
 			variant: Some(variant.into()),
 			data: Vec::with_capacity(capacity),
 		}
 	}
 }
-impl SerializeSeq for IntoVecValSerializer {
-	type Ok = Val;
+impl<'s> SerializeSeq for IntoVecValSerializer<'_, 's> {
+	type Ok = LocalVal<'s>;
 	type Error = JrError;
 
 	fn serialize_element<T>(&mut self, value: &T) -> Result<()>
 	where
 		T: ?Sized + Serialize,
 	{
-		let value = value.serialize(IntoValSerializer)?;
+		let value = value.serialize(IntoValSerializer(self.s))?;
 		self.data.push(value);
 		Ok(())
 	}
 
-	fn end(self) -> Result<Val> {
-		let inner = Val::arr(self.data);
+	fn end(self) -> Result<LocalVal<'s>> {
+		let inner = LocalVal::Arr(LocalArr::eager(self.s, self.data));
 		if let Some(variant) = self.variant {
-			let mut out = ObjValue::builder_with_capacity(1);
+			let mut out = LocalObj::builder_with_capacity(1);
 			out.field(variant).value(inner);
-			Ok(Val::Obj(out.build()))
+			Ok(LocalVal::Obj(out.build(self.s)))
 		} else {
 			Ok(inner)
 		}
 	}
 }
-impl SerializeTuple for IntoVecValSerializer {
-	type Ok = Val;
+impl<'s> SerializeTuple for IntoVecValSerializer<'_, 's> {
+	type Ok = LocalVal<'s>;
 	type Error = JrError;
 
 	fn serialize_element<T>(&mut self, value: &T) -> Result<()>
@@ -291,12 +344,12 @@ impl SerializeTuple for IntoVecValSerializer {
 		SerializeSeq::serialize_element(self, value)
 	}
 
-	fn end(self) -> Result<Val> {
+	fn end(self) -> Result<LocalVal<'s>> {
 		SerializeSeq::end(self)
 	}
 }
-impl SerializeTupleVariant for IntoVecValSerializer {
-	type Ok = Val;
+impl<'s> SerializeTupleVariant for IntoVecValSerializer<'_, 's> {
+	type Ok = LocalVal<'s>;
 	type Error = JrError;
 
 	fn serialize_field<T>(&mut self, value: &T) -> Result<()>
@@ -306,12 +359,12 @@ impl SerializeTupleVariant for IntoVecValSerializer {
 		SerializeSeq::serialize_element(self, value)
 	}
 
-	fn end(self) -> Result<Val> {
+	fn end(self) -> Result<LocalVal<'s>> {
 		SerializeSeq::end(self)
 	}
 }
-impl SerializeTupleStruct for IntoVecValSerializer {
-	type Ok = Val;
+impl<'s> SerializeTupleStruct for IntoVecValSerializer<'_, 's> {
+	type Ok = LocalVal<'s>;
 	type Error = JrError;
 
 	fn serialize_field<T>(&mut self, value: &T) -> Result<()>
@@ -321,49 +374,57 @@ impl SerializeTupleStruct for IntoVecValSerializer {
 		SerializeSeq::serialize_element(self, value)
 	}
 
-	fn end(self) -> Result<Val> {
+	fn end(self) -> Result<LocalVal<'s>> {
 		SerializeSeq::end(self)
 	}
 }
 
-struct IntoObjValueSerializer {
+struct IntoObjValueSerializer<'a, 's> {
+	s: &'a mut Scope<'s>,
 	variant: Option<IStr>,
-	data: ObjValueBuilder,
+	data: LocalObjBuilder<'s>,
 	key: Option<IStr>,
 }
-impl IntoObjValueSerializer {
-	fn new() -> Self {
+impl<'a, 's> IntoObjValueSerializer<'a, 's> {
+	fn new(s: &'a mut Scope<'s>) -> Self {
 		Self {
+			s,
 			variant: None,
-			data: ObjValue::builder(),
+			data: LocalObj::builder(),
 			key: None,
 		}
 	}
-	fn with_capacity(capacity: usize) -> Self {
+	fn with_capacity(s: &'a mut Scope<'s>, capacity: usize) -> Self {
 		Self {
+			s,
 			variant: None,
-			data: ObjValue::builder_with_capacity(capacity),
+			data: LocalObj::builder_with_capacity(capacity),
 			key: None,
 		}
 	}
-	fn variant_with_capacity(variant: impl Into<IStr>, capacity: usize) -> Self {
+	fn variant_with_capacity(
+		s: &'a mut Scope<'s>,
+		variant: impl Into<IStr>,
+		capacity: usize,
+	) -> Self {
 		Self {
+			s,
 			variant: Some(variant.into()),
-			data: ObjValue::builder_with_capacity(capacity),
+			data: LocalObj::builder_with_capacity(capacity),
 			key: None,
 		}
 	}
 }
-impl SerializeMap for IntoObjValueSerializer {
-	type Ok = Val;
+impl<'s> SerializeMap for IntoObjValueSerializer<'_, 's> {
+	type Ok = LocalVal<'s>;
 	type Error = JrError;
 
 	fn serialize_key<T>(&mut self, key: &T) -> Result<()>
 	where
 		T: ?Sized + Serialize,
 	{
-		let key = key.serialize(IntoValSerializer)?;
-		let key = key.to_string()?;
+		let key = key.serialize(IntoValSerializer(self.s))?;
+		let key = key.to_string(self.s)?;
 		self.key = Some(key);
 		Ok(())
 	}
@@ -373,7 +434,7 @@ impl SerializeMap for IntoObjValueSerializer {
 		T: ?Sized + Serialize,
 	{
 		let key = self.key.take().expect("no serialize_key called");
-		let value = value.serialize(IntoValSerializer)?;
+		let value = value.serialize(IntoValSerializer(self.s))?;
 		self.data.field(key).try_value(value)?;
 		Ok(())
 	}
@@ -384,26 +445,26 @@ impl SerializeMap for IntoObjValueSerializer {
 		K: ?Sized + Serialize,
 		V: ?Sized + Serialize,
 	{
-		let key = key.serialize(IntoValSerializer)?;
-		let key = key.to_string()?;
-		let value = value.serialize(IntoValSerializer)?;
+		let key = key.serialize(IntoValSerializer(self.s))?;
+		let key = key.to_string(self.s)?;
+		let value = value.serialize(IntoValSerializer(self.s))?;
 		self.data.field(key).try_value(value)?;
 		Ok(())
 	}
 
-	fn end(self) -> Result<Val> {
-		let inner = Val::Obj(self.data.build());
+	fn end(self) -> Result<LocalVal<'s>> {
+		let inner = LocalVal::Obj(self.data.build(self.s));
 		if let Some(variant) = self.variant {
-			let mut out = ObjValue::builder_with_capacity(1);
+			let mut out = LocalObj::builder_with_capacity(1);
 			out.field(variant).value(inner);
-			Ok(Val::Obj(out.build()))
+			Ok(LocalVal::Obj(out.build(self.s)))
 		} else {
 			Ok(inner)
 		}
 	}
 }
-impl SerializeStruct for IntoObjValueSerializer {
-	type Ok = Val;
+impl<'s> SerializeStruct for IntoObjValueSerializer<'_, 's> {
+	type Ok = LocalVal<'s>;
 	type Error = JrError;
 
 	fn serialize_field<T>(&mut self, key: &'static str, value: &T) -> Result<()>
@@ -414,12 +475,12 @@ impl SerializeStruct for IntoObjValueSerializer {
 		Ok(())
 	}
 
-	fn end(self) -> Result<Val> {
+	fn end(self) -> Result<LocalVal<'s>> {
 		SerializeMap::end(self)
 	}
 }
-impl SerializeStructVariant for IntoObjValueSerializer {
-	type Ok = Val;
+impl<'s> SerializeStructVariant for IntoObjValueSerializer<'_, 's> {
+	type Ok = LocalVal<'s>;
 
 	type Error = JrError;
 
@@ -431,104 +492,104 @@ impl SerializeStructVariant for IntoObjValueSerializer {
 		Ok(())
 	}
 
-	fn end(self) -> Result<Val> {
+	fn end(self) -> Result<LocalVal<'s>> {
 		SerializeMap::end(self)
 	}
 }
 
-struct IntoValSerializer;
-impl Serializer for IntoValSerializer {
-	type Ok = Val;
+struct IntoValSerializer<'a, 's>(&'a mut Scope<'s>);
+impl<'a, 's> Serializer for IntoValSerializer<'a, 's> {
+	type Ok = LocalVal<'s>;
 
 	type Error = JrError;
 
-	type SerializeSeq = IntoVecValSerializer;
+	type SerializeSeq = IntoVecValSerializer<'a, 's>;
 
-	type SerializeTuple = IntoVecValSerializer;
+	type SerializeTuple = IntoVecValSerializer<'a, 's>;
 
-	type SerializeTupleStruct = IntoVecValSerializer;
+	type SerializeTupleStruct = IntoVecValSerializer<'a, 's>;
 
-	type SerializeTupleVariant = IntoVecValSerializer;
+	type SerializeTupleVariant = IntoVecValSerializer<'a, 's>;
 
-	type SerializeMap = IntoObjValueSerializer;
+	type SerializeMap = IntoObjValueSerializer<'a, 's>;
 
-	type SerializeStruct = IntoObjValueSerializer;
+	type SerializeStruct = IntoObjValueSerializer<'a, 's>;
 
-	type SerializeStructVariant = IntoObjValueSerializer;
+	type SerializeStructVariant = IntoObjValueSerializer<'a, 's>;
 
-	fn serialize_bool(self, v: bool) -> Result<Val> {
-		Ok(Val::Bool(v))
+	fn serialize_bool(self, v: bool) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Bool(v))
 	}
 
-	fn serialize_i8(self, v: i8) -> Result<Val> {
-		Ok(Val::Num(v.into()))
+	fn serialize_i8(self, v: i8) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(v.into()))
 	}
 
-	fn serialize_i16(self, v: i16) -> Result<Val> {
-		Ok(Val::Num(v.into()))
+	fn serialize_i16(self, v: i16) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(v.into()))
 	}
 
-	fn serialize_i32(self, v: i32) -> Result<Val> {
-		Ok(Val::Num(v.into()))
+	fn serialize_i32(self, v: i32) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(v.into()))
 	}
 
-	fn serialize_i64(self, v: i64) -> Result<Val> {
-		Ok(Val::Str(v.to_string().into()))
+	fn serialize_i64(self, v: i64) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Str(v.to_string().into()))
 	}
 
-	fn serialize_u8(self, v: u8) -> Result<Val> {
-		Ok(Val::Num(v.into()))
+	fn serialize_u8(self, v: u8) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(v.into()))
 	}
 
-	fn serialize_u16(self, v: u16) -> Result<Val> {
-		Ok(Val::Num(v.into()))
+	fn serialize_u16(self, v: u16) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(v.into()))
 	}
 
-	fn serialize_u32(self, v: u32) -> Result<Val> {
-		Ok(Val::Num(v.into()))
+	fn serialize_u32(self, v: u32) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(v.into()))
 	}
 
-	fn serialize_u64(self, v: u64) -> Result<Val> {
-		Ok(Val::Str(v.to_string().into()))
+	fn serialize_u64(self, v: u64) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Str(v.to_string().into()))
 	}
 
-	fn serialize_f32(self, v: f32) -> Result<Val> {
-		Ok(Val::try_num(f64::from(v))?)
+	fn serialize_f32(self, v: f32) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::try_num(f64::from(v))?)
 	}
 
-	fn serialize_f64(self, v: f64) -> Result<Val> {
-		Ok(Val::try_num(v)?)
+	fn serialize_f64(self, v: f64) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::try_num(v)?)
 	}
 
-	fn serialize_char(self, v: char) -> Result<Val> {
-		Ok(Val::Str(v.to_string().into()))
+	fn serialize_char(self, v: char) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Str(v.to_string().into()))
 	}
 
-	fn serialize_str(self, v: &str) -> Result<Val> {
-		Ok(Val::Str(v.into()))
+	fn serialize_str(self, v: &str) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Str(v.into()))
 	}
 
-	fn serialize_bytes(self, v: &[u8]) -> Result<Val> {
-		Ok(Val::arr(IBytes::from(v)))
+	fn serialize_bytes(self, v: &[u8]) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Arr(LocalArr::new(self.0, IBytes::from(v))))
 	}
 
-	fn serialize_none(self) -> Result<Val> {
-		Ok(Val::Null)
+	fn serialize_none(self) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Null)
 	}
 
-	fn serialize_some<T>(self, value: &T) -> Result<Val>
+	fn serialize_some<T>(self, value: &T) -> Result<LocalVal<'s>>
 	where
 		T: ?Sized + Serialize,
 	{
 		value.serialize(self)
 	}
 
-	fn serialize_unit(self) -> Result<Val> {
-		Ok(Val::Null)
+	fn serialize_unit(self) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Null)
 	}
 
-	fn serialize_unit_struct(self, _name: &'static str) -> Result<Val> {
-		Ok(Val::Null)
+	fn serialize_unit_struct(self, _name: &'static str) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Null)
 	}
 
 	fn serialize_unit_variant(
@@ -536,11 +597,11 @@ impl Serializer for IntoValSerializer {
 		_name: &'static str,
 		_variant_index: u32,
 		variant: &'static str,
-	) -> Result<Val> {
-		Ok(Val::Str(variant.into()))
+	) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Str(variant.into()))
 	}
 
-	fn serialize_newtype_struct<T>(self, _name: &'static str, value: &T) -> Result<Val>
+	fn serialize_newtype_struct<T>(self, _name: &'static str, value: &T) -> Result<LocalVal<'s>>
 	where
 		T: ?Sized + Serialize,
 	{
@@ -553,25 +614,25 @@ impl Serializer for IntoValSerializer {
 		_variant_index: u32,
 		variant: &'static str,
 		value: &T,
-	) -> Result<Val>
+	) -> Result<LocalVal<'s>>
 	where
 		T: ?Sized + Serialize,
 	{
-		let mut out = ObjValue::builder_with_capacity(1);
-		let value = value.serialize(self)?;
+		let mut out = LocalObj::builder_with_capacity(1);
+		let value = value.serialize(IntoValSerializer(self.0))?;
 		out.field(variant).value(value);
-		Ok(Val::Obj(out.build()))
+		Ok(LocalVal::Obj(out.build(self.0)))
 	}
 
 	fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-		Ok(len.map_or_else(
-			IntoVecValSerializer::new,
-			IntoVecValSerializer::with_capacity,
-		))
+		Ok(match len {
+			Some(len) => IntoVecValSerializer::with_capacity(self.0, len),
+			None => IntoVecValSerializer::new(self.0),
+		})
 	}
 
 	fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
-		Ok(IntoVecValSerializer::with_capacity(len))
+		Ok(IntoVecValSerializer::with_capacity(self.0, len))
 	}
 
 	fn serialize_tuple_struct(
@@ -579,7 +640,7 @@ impl Serializer for IntoValSerializer {
 		_name: &'static str,
 		len: usize,
 	) -> Result<Self::SerializeTupleStruct, Self::Error> {
-		Ok(IntoVecValSerializer::with_capacity(len))
+		Ok(IntoVecValSerializer::with_capacity(self.0, len))
 	}
 
 	fn serialize_tuple_variant(
@@ -589,14 +650,16 @@ impl Serializer for IntoValSerializer {
 		variant: &'static str,
 		len: usize,
 	) -> Result<Self::SerializeTupleVariant, Self::Error> {
-		Ok(IntoVecValSerializer::variant_with_capacity(variant, len))
+		Ok(IntoVecValSerializer::variant_with_capacity(
+			self.0, variant, len,
+		))
 	}
 
 	fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-		Ok(len.map_or_else(
-			IntoObjValueSerializer::new,
-			IntoObjValueSerializer::with_capacity,
-		))
+		Ok(match len {
+			Some(len) => IntoObjValueSerializer::with_capacity(self.0, len),
+			None => IntoObjValueSerializer::new(self.0),
+		})
 	}
 
 	fn serialize_struct(
@@ -604,7 +667,7 @@ impl Serializer for IntoValSerializer {
 		_name: &'static str,
 		len: usize,
 	) -> Result<Self::SerializeStruct, Self::Error> {
-		Ok(IntoObjValueSerializer::with_capacity(len))
+		Ok(IntoObjValueSerializer::with_capacity(self.0, len))
 	}
 
 	fn serialize_struct_variant(
@@ -614,13 +677,22 @@ impl Serializer for IntoValSerializer {
 		variant: &'static str,
 		len: usize,
 	) -> Result<Self::SerializeStructVariant, Self::Error> {
-		Ok(IntoObjValueSerializer::variant_with_capacity(variant, len))
+		Ok(IntoObjValueSerializer::variant_with_capacity(
+			self.0, variant, len,
+		))
 	}
 }
 
-impl Val {
-	pub fn from_serde(v: impl Serialize) -> Result<Self, JrError> {
-		v.serialize(IntoValSerializer)
+impl<'s> LocalVal<'s> {
+	pub fn from_serde(s: &mut Scope<'s>, v: impl Serialize) -> Result<Self, JrError> {
+		v.serialize(IntoValSerializer(s))
+	}
+
+	pub fn from_deserializer<'de, D>(s: &mut Scope<'s>, deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		ValSeed(s).deserialize(deserializer)
 	}
 }
 

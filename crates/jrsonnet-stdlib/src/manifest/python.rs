@@ -1,7 +1,8 @@
 use jrsonnet_evaluator::{
-	Result, Val, bail,
+	LocalVal, Result, bail,
 	manifest::{ManifestFormat, ToStringFormat, escape_string_json_buf},
 };
+use jrsonnet_gc::{Scope, scope};
 
 pub struct PythonFormat {
 	#[cfg(feature = "exp-preserve-order")]
@@ -18,30 +19,37 @@ impl PythonFormat {
 }
 
 impl ManifestFormat for PythonFormat {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
 		match val {
-			Val::Bool(true) => buf.push_str("True"),
-			Val::Bool(false) => buf.push_str("False"),
-			Val::Null => buf.push_str("None"),
-			Val::Str(s) => escape_string_json_buf(&s.to_string(), buf),
-			Val::Num(_) => ToStringFormat.manifest_buf(val, buf)?,
+			LocalVal::Bool(true) => buf.push_str("True"),
+			LocalVal::Bool(false) => buf.push_str("False"),
+			LocalVal::Null => buf.push_str("None"),
+			LocalVal::Str(str) => escape_string_json_buf(&str.to_string(), buf),
+			LocalVal::Num(_) => ToStringFormat.manifest_buf(s, val, buf)?,
 			#[cfg(feature = "exp-bigint")]
-			Val::BigInt(_) => ToStringFormat.manifest_buf(val, buf)?,
-			Val::Arr(arr) => {
+			LocalVal::BigInt(_) => ToStringFormat.manifest_buf(s, val, buf)?,
+			LocalVal::Arr(arr) => {
 				buf.push('[');
-				for (i, el) in arr.iter().enumerate() {
-					let el = el?;
+				for i in 0..arr.len32() {
 					if i != 0 {
 						buf.push_str(", ");
 					}
-					self.manifest_buf(&el, buf)?;
+					scope!(let c, s);
+					let el = arr.get32(c, i)?.expect("in bounds");
+					self.manifest_buf(c, &el, buf)?;
 				}
 				buf.push(']');
 			}
-			Val::Obj(obj) => {
-				obj.run_assertions()?;
+			LocalVal::Obj(obj) => {
+				obj.run_assertions(s)?;
 				buf.push('{');
 				let fields = obj.fields(
+					s,
 					#[cfg(feature = "exp-preserve-order")]
 					self.preserve_order,
 				);
@@ -51,12 +59,13 @@ impl ManifestFormat for PythonFormat {
 					}
 					escape_string_json_buf(&field, buf);
 					buf.push_str(": ");
-					let value = obj.get(field)?.expect("field exists");
-					self.manifest_buf(&value, buf)?;
+					scope!(let c, s);
+					let value = obj.get(c, field)?.expect("field exists");
+					self.manifest_buf(c, &value, buf)?;
 				}
 				buf.push('}');
 			}
-			Val::Func(_) => bail!("tried to manifest function"),
+			LocalVal::Func(_) => bail!("tried to manifest function"),
 		}
 		Ok(())
 	}
@@ -77,17 +86,23 @@ impl PythonVarsFormat {
 }
 
 impl ManifestFormat for PythonVarsFormat {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
 		let inner = PythonFormat {
 			#[cfg(feature = "exp-preserve-order")]
 			preserve_order: self.preserve_order,
 		};
-		let Val::Obj(obj) = val else {
+		let LocalVal::Obj(obj) = val else {
 			bail!("python vars root should be object");
 		};
-		obj.run_assertions()?;
+		obj.run_assertions(s)?;
 
 		let fields = obj.fields(
+			s,
 			#[cfg(feature = "exp-preserve-order")]
 			self.preserve_order,
 		);
@@ -96,7 +111,9 @@ impl ManifestFormat for PythonVarsFormat {
 			// Yep, no escaping
 			buf.push_str(&field);
 			buf.push_str(" = ");
-			inner.manifest_buf(&obj.get(field)?.expect("field exists"), buf)?;
+			scope!(let c, s);
+			let value = obj.get(c, field)?.expect("field exists");
+			inner.manifest_buf(c, &value, buf)?;
 			buf.push('\n');
 		}
 		Ok(())

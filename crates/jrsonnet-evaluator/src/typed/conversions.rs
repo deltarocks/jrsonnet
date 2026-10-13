@@ -1,84 +1,49 @@
-use std::{any::TypeId, collections::BTreeMap, marker::PhantomData, mem::transmute, ops::Deref};
+use std::{collections::BTreeMap, ops::Deref};
 
-use jrsonnet_gcmodule::Trace;
-use jrsonnet_interner::{IBytes, IStr};
+use jrsonnet_gc::{IBytes, IStr, Scope, scope};
 use jrsonnet_ir::NumValue;
 use jrsonnet_types::{ComplexValType, ValType};
 
 use crate::{
-	ObjValue, ObjValueBuilder, Result, ResultExt, Thunk, Val,
-	arr::ArrValue,
+	LocalObj, LocalObjBuilder, LocalVal, Result, ResultExt, Thunk,
+	arr::LocalArr,
 	bail,
 	error::ErrorKind::*,
-	function::FuncVal,
+	function::LocalFunc,
 	typed::CheckType,
-	val::{IndexableVal, StrValue, ThunkMapper},
+	val::{IndexableVal, StrValue},
 };
 
 #[doc(hidden)]
 pub mod __typed_macro_prelude {
 	pub use ::jrsonnet_evaluator::{
-		IStr, ObjValue, ObjValueBuilder, State, Val,
+		LocalObj, LocalObjBuilder, LocalVal, State,
 		error::{ErrorKind, Result as JrResult},
 		typed::{
 			CheckType, ComplexValType, FromUntyped, IntoUntyped, ParseTypedObj, SerializeTypedObj,
 			Typed,
 		},
 	};
+	pub use jrsonnet_gc::{IStr, Scope};
 }
 pub use jrsonnet_macros::{FromUntyped, IntoUntyped, Typed};
-
-#[derive(Trace)]
-struct ThunkFromUntyped<K: Trace>(PhantomData<fn() -> K>);
-impl<K> ThunkMapper<Val> for ThunkFromUntyped<K>
-where
-	K: Typed + FromUntyped + Trace,
-{
-	type Output = K;
-
-	fn map(self, from: Val) -> Result<Self::Output> {
-		K::from_untyped(from)
-	}
-}
-impl<K: Trace> Default for ThunkFromUntyped<K> {
-	fn default() -> Self {
-		Self(PhantomData)
-	}
-}
-#[derive(Trace)]
-struct ThunkIntoUntyped<K: Trace>(PhantomData<fn() -> K>);
-impl<K> ThunkMapper<K> for ThunkIntoUntyped<K>
-where
-	K: Typed + Trace + IntoUntyped,
-{
-	type Output = Val;
-
-	fn map(self, from: K) -> Result<Self::Output> {
-		K::into_untyped(from)
-	}
-}
-impl<K: Trace> Default for ThunkIntoUntyped<K> {
-	fn default() -> Self {
-		Self(PhantomData)
-	}
-}
 
 #[diagnostic::on_unimplemented(
 	note = "don't implement `ParseTypedObj` directly, it is automatically provided by `FromUntyped` derive"
 )]
-pub trait ParseTypedObj: Typed {
-	fn parse(obj: &ObjValue) -> Result<Self>;
+pub trait ParseTypedObj<'s>: Typed {
+	fn parse(s: &mut Scope<'s>, obj: LocalObj<'s>) -> Result<Self>;
 }
 
 #[diagnostic::on_unimplemented(
 	note = "don't implement `SerializeTypedObj` directly, it is automatically provided by `IntoUntyped` derive"
 )]
-pub trait SerializeTypedObj: Typed {
-	fn serialize(self, out: &mut ObjValueBuilder) -> Result<()>;
-	fn into_object(self) -> Result<ObjValue> {
-		let mut builder = ObjValueBuilder::new();
-		self.serialize(&mut builder)?;
-		Ok(builder.build())
+pub trait SerializeTypedObj<'s>: Typed {
+	fn serialize(self, s: &mut Scope<'s>, out: &mut LocalObjBuilder<'s>) -> Result<()>;
+	fn into_object(self, s: &mut Scope<'s>) -> Result<LocalObj<'s>> {
+		let mut builder = LocalObjBuilder::new();
+		self.serialize(s, &mut builder)?;
+		Ok(builder.build(s))
 	}
 }
 
@@ -91,36 +56,38 @@ where
 {
 	const TYPE: &'static ComplexValType = <&T as Typed>::TYPE;
 }
-pub trait IntoUntyped: Typed {
+pub trait IntoUntyped<'s>: Typed {
 	// Whatever caller should use `into_lazy_untyped` instead of `into_untyped`
 	fn provides_lazy() -> bool {
 		false
 	}
-	fn into_untyped(typed: Self) -> Result<Val>;
-	fn into_lazy_untyped(typed: Self) -> Thunk<Val> {
-		Thunk::from(Self::into_untyped(typed))
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>>;
+	fn into_lazy_untyped(self, s: &mut Scope<'s>) -> Thunk<'s> {
+		let res = self.into_untyped(s);
+		Thunk::result(s, res)
 	}
 }
 
-pub trait IntoUntypedResult: Typed {
+pub trait IntoUntypedResult<'s>: Typed {
 	/// Hack to make builtins be able to return non-result values, and make macros able to convert those values to result
 	/// This method returns identity in impl Typed for Result, and should not be overriden
 	#[doc(hidden)]
-	fn into_untyped_result(typed: Self) -> Result<Val>;
+	fn into_untyped_result(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>>;
 }
-impl<T> IntoUntypedResult for T
+impl<'s, T> IntoUntypedResult<'s> for T
 where
-	T: IntoUntyped,
+	T: IntoUntyped<'s>,
 {
-	fn into_untyped_result(typed: Self) -> Result<Val> {
-		T::into_untyped(typed)
+	fn into_untyped_result(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		self.into_untyped(s)
 	}
 }
 
-pub trait FromUntyped: Typed {
-	fn from_untyped(untyped: Val) -> Result<Self>;
-	fn from_lazy_untyped(lazy: Thunk<Val>) -> Result<Self> {
-		Self::from_untyped(lazy.evaluate()?)
+pub trait FromUntyped<'s>: Typed {
+	fn from_untyped(s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self>;
+	fn from_lazy_untyped(s: &mut Scope<'s>, lazy: Thunk<'s>) -> Result<Self> {
+		let value = lazy.evaluate(s)?;
+		Self::from_untyped(s, value)
 	}
 
 	// Whatever caller should use `from_lazy_untyped` instead of `from_untyped` when possible
@@ -129,96 +96,43 @@ pub trait FromUntyped: Typed {
 	}
 }
 
-impl<T> Typed for Thunk<T>
-where
-	T: Typed + Trace + Clone,
-{
-	const TYPE: &'static ComplexValType = &ComplexValType::Lazy(T::TYPE);
+impl Typed for Thunk<'_> {
+	const TYPE: &'static ComplexValType = &ComplexValType::Lazy(&ComplexValType::Any);
 }
-
-#[inline]
-fn try_cast_thunk_val<T: 'static>(typed: Thunk<T>) -> Result<Thunk<Val>, Thunk<T>> {
-	if TypeId::of::<T>() == TypeId::of::<Val>() {
-		// SAFETY: We know that it is exactly the same type, and we discard the original after that
-		// to avoid double-free.
-		let transmuted = unsafe { transmute::<Thunk<T>, Thunk<Val>>(typed) };
-		Ok(transmuted)
-	} else {
-		Err(typed)
-	}
-}
-impl<T> IntoUntyped for Thunk<T>
-where
-	T: IntoUntyped + Trace + Clone,
-{
+impl<'s> IntoUntyped<'s> for Thunk<'s> {
 	#[inline]
-	fn into_untyped(typed: Self) -> Result<Val> {
-		T::into_untyped(typed.evaluate()?)
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		self.evaluate(s)
 	}
 	fn provides_lazy() -> bool {
 		true
 	}
-
-	fn into_lazy_untyped(inner: Self) -> Thunk<Val> {
-		// Avoid lazy mapping
-		let inner = match try_cast_thunk_val(inner) {
-			Ok(v) => return v,
-			Err(e) => e,
-		};
-		inner.map(<ThunkIntoUntyped<T>>::default())
+	fn into_lazy_untyped(self, _s: &mut Scope<'s>) -> Thunk<'s> {
+		self
 	}
 }
-impl<T> IntoUntyped for &Thunk<T>
-where
-	T: IntoUntyped + Trace + Clone,
-{
-	fn into_untyped(typed: Self) -> Result<Val> {
-		T::into_untyped(typed.evaluate()?)
+impl<'s> IntoUntyped<'s> for &Thunk<'s> {
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		self.evaluate(s)
 	}
 	fn provides_lazy() -> bool {
 		true
 	}
-
-	fn into_lazy_untyped(inner: Self) -> Thunk<Val> {
-		// Avoid lazy mapping
-		let inner = match try_cast_thunk_val(inner.clone()) {
-			Ok(v) => return v,
-			Err(e) => e,
-		};
-		inner.map(<ThunkIntoUntyped<T>>::default())
+	fn into_lazy_untyped(self, _s: &mut Scope<'s>) -> Thunk<'s> {
+		self.clone()
 	}
 }
-
-#[inline]
-fn try_cast_thunk_t<T: 'static>(typed: Thunk<Val>) -> Result<Thunk<T>, Thunk<Val>> {
-	if TypeId::of::<T>() == TypeId::of::<Val>() {
-		// SAFETY: We know that it is exactly the same type, and we discard the original after that
-		// to avoid double-free.
-		let transmuted = unsafe { transmute::<Thunk<Val>, Thunk<T>>(typed) };
-		Ok(transmuted)
-	} else {
-		Err(typed)
-	}
-}
-impl<T> FromUntyped for Thunk<T>
-where
-	T: Typed + FromUntyped + Trace + Clone,
-{
-	fn from_untyped(untyped: Val) -> Result<Self> {
-		Self::from_lazy_untyped(Thunk::evaluated(untyped))
+impl<'s> FromUntyped<'s> for Thunk<'s> {
+	fn from_untyped(_s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self> {
+		Ok(Thunk::evaluated(untyped))
 	}
 
 	fn wants_lazy() -> bool {
 		true
 	}
 
-	fn from_lazy_untyped(inner: Thunk<Val>) -> Result<Self> {
-		// Avoid lazy mapping
-		let inner = match try_cast_thunk_t(inner) {
-			Ok(v) => return Ok(v),
-			Err(e) => e,
-		};
-		Ok(inner.map(<ThunkFromUntyped<T>>::default()))
+	fn from_lazy_untyped(_s: &mut Scope<'s>, lazy: Thunk<'s>) -> Result<Self> {
+		Ok(lazy)
 	}
 }
 
@@ -228,11 +142,11 @@ macro_rules! impl_int {
 			const TYPE: &'static ComplexValType =
 				&ComplexValType::BoundedNumber(Some(Self::MIN as f64), Some(Self::MAX as f64));
 		}
-		impl FromUntyped for $ty {
-			fn from_untyped(value: Val) -> Result<Self> {
-				<Self as Typed>::TYPE.check(&value)?;
+		impl<'s> FromUntyped<'s> for $ty {
+			fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+				<Self as Typed>::TYPE.check(s, &value)?;
 				match value {
-					Val::Num(n) => {
+					LocalVal::Num(n) => {
 						let n = n.get();
 						#[allow(clippy::float_cmp)]
 						if n.trunc() != n {
@@ -248,14 +162,14 @@ macro_rules! impl_int {
 				}
 			}
 		}
-		impl IntoUntyped for &$ty {
-			fn into_untyped(value: Self) -> Result<Val> {
-				Ok(Val::Num((*value).into()))
+		impl<'s> IntoUntyped<'s> for &$ty {
+			fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+				Ok(LocalVal::Num((*self).into()))
 			}
 		}
-		impl IntoUntyped for $ty {
-			fn into_untyped(value: Self) -> Result<Val> {
-				Ok(Val::Num(value.into()))
+		impl<'s> IntoUntyped<'s> for $ty {
+			fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+				Ok(LocalVal::Num(self.into()))
 			}
 		}
 	)*};
@@ -296,11 +210,11 @@ macro_rules! impl_bounded_int {
 				);
 		}
 
-		impl<const MIN: $ty, const MAX: $ty> FromUntyped for $name<MIN, MAX> {
-			fn from_untyped(value: Val) -> Result<Self> {
-				<Self as Typed>::TYPE.check(&value)?;
+		impl<'s, const MIN: $ty, const MAX: $ty> FromUntyped<'s> for $name<MIN, MAX> {
+			fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+				<Self as Typed>::TYPE.check(s, &value)?;
 				match value {
-					Val::Num(n) => {
+					LocalVal::Num(n) => {
 						let n = n.get();
 						#[allow(clippy::float_cmp)]
 						if n.trunc() != n {
@@ -317,10 +231,10 @@ macro_rules! impl_bounded_int {
 			}
 		}
 
-		impl<const MIN: $ty, const MAX: $ty> IntoUntyped for $name<MIN, MAX> {
+		impl<'s, const MIN: $ty, const MAX: $ty> IntoUntyped<'s> for $name<MIN, MAX> {
 			#[allow(clippy::cast_lossless)]
-			fn into_untyped(value: Self) -> Result<Val> {
-				Ok(Val::try_num(value.0)?)
+			fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+				Ok(LocalVal::try_num(self.0)?)
 			}
 		}
 	)*};
@@ -337,21 +251,21 @@ impl_bounded_int!(
 impl Typed for f64 {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Num);
 }
-impl IntoUntyped for &f64 {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::try_num(*value)?)
+impl<'s> IntoUntyped<'s> for &f64 {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::try_num(*self)?)
 	}
 }
-impl IntoUntyped for f64 {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::try_num(value)?)
+impl<'s> IntoUntyped<'s> for f64 {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::try_num(self)?)
 	}
 }
-impl FromUntyped for f64 {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for f64 {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Num(n) => Ok(n.get()),
+			LocalVal::Num(n) => Ok(n.get()),
 			_ => unreachable!(),
 		}
 	}
@@ -361,16 +275,16 @@ pub struct PositiveF64(pub f64);
 impl Typed for PositiveF64 {
 	const TYPE: &'static ComplexValType = &ComplexValType::BoundedNumber(Some(0.0), None);
 }
-impl IntoUntyped for &PositiveF64 {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::try_num(value.0)?)
+impl<'s> IntoUntyped<'s> for &PositiveF64 {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::try_num(self.0)?)
 	}
 }
-impl FromUntyped for PositiveF64 {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for PositiveF64 {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Num(n) => Ok(Self(n.get())),
+			LocalVal::Num(n) => Ok(Self(n.get())),
 			_ => unreachable!(),
 		}
 	}
@@ -379,16 +293,16 @@ impl Typed for usize {
 	const TYPE: &'static ComplexValType =
 		&ComplexValType::BoundedNumber(Some(0.0), Some(NumValue::MAX_SAFE_INTEGER));
 }
-impl IntoUntyped for usize {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::try_num(value)?)
+impl<'s> IntoUntyped<'s> for usize {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::try_num(self)?)
 	}
 }
-impl FromUntyped for usize {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for usize {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Num(n) => {
+			LocalVal::Num(n) => {
 				let n = n.get();
 				#[allow(clippy::float_cmp)]
 				if n.trunc() != n {
@@ -409,16 +323,16 @@ impl FromUntyped for usize {
 impl Typed for IStr {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Str);
 }
-impl IntoUntyped for IStr {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::string(value))
+impl<'s> IntoUntyped<'s> for IStr {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::string(self))
 	}
 }
-impl FromUntyped for IStr {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for IStr {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Str(s) => Ok(s.into_flat()),
+			LocalVal::Str(s) => Ok(s.into_flat()),
 			_ => unreachable!(),
 		}
 	}
@@ -427,34 +341,34 @@ impl FromUntyped for IStr {
 impl Typed for String {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Str);
 }
-impl IntoUntyped for String {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::string(value))
+impl<'s> IntoUntyped<'s> for String {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::string(self))
 	}
 }
-impl FromUntyped for String {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for String {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Str(s) => Ok(s.to_string()),
+			LocalVal::Str(s) => Ok(s.to_string()),
 			_ => unreachable!(),
 		}
 	}
 }
 
-impl Typed for StrValue {
+impl Typed for StrValue<'_> {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Str);
 }
-impl IntoUntyped for StrValue {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::Str(value))
+impl<'s> IntoUntyped<'s> for StrValue<'s> {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Str(self))
 	}
 }
-impl FromUntyped for StrValue {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for StrValue<'s> {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Str(s) => Ok(s),
+			LocalVal::Str(s) => Ok(s),
 			_ => unreachable!(),
 		}
 	}
@@ -463,21 +377,21 @@ impl FromUntyped for StrValue {
 impl Typed for char {
 	const TYPE: &'static ComplexValType = &ComplexValType::Char;
 }
-impl IntoUntyped for &char {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::string(*value))
+impl<'s> IntoUntyped<'s> for &char {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::string(*self))
 	}
 }
-impl IntoUntyped for char {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::string(value))
+impl<'s> IntoUntyped<'s> for char {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::string(self))
 	}
 }
-impl FromUntyped for char {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for char {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Str(s) => Ok(s.into_flat().chars().next().unwrap()),
+			LocalVal::Str(s) => Ok(s.into_flat().chars().next().unwrap()),
 			_ => unreachable!(),
 		}
 	}
@@ -490,30 +404,26 @@ where
 {
 	const TYPE: &'static ComplexValType = &ComplexValType::ArrayRef(T::TYPE);
 }
-impl<T: Typed + IntoUntyped> IntoUntyped for Vec<T> {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::Arr(
-			value
-				.into_iter()
-				.map(T::into_untyped)
-				.collect::<Result<ArrValue>>()?,
-		))
+impl<'s, T: Typed + IntoUntyped<'s>> IntoUntyped<'s> for Vec<T> {
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Arr(LocalArr::from_typed(s, self)?))
 	}
 }
-impl<T: Typed + FromUntyped> FromUntyped for Vec<T> {
-	fn from_untyped(value: Val) -> Result<Self> {
-		let Val::Arr(a) = value else {
-			<Self as Typed>::TYPE.check(&value)?;
+impl<'s, T: Typed + FromUntyped<'s>> FromUntyped<'s> for Vec<T> {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		let LocalVal::Arr(a) = value else {
+			<Self as Typed>::TYPE.check(s, &value)?;
 			unreachable!("typecheck should fail")
 		};
-		a.iter()
-			.enumerate()
-			.map(|(i, r)| {
-				r.and_then(|t| {
-					T::from_untyped(t).with_description(|| format!("parsing elem <{i}>"))
-				})
-			})
-			.collect::<Result<Self>>()
+		let mut out = Self::with_capacity(a.len());
+		for i in 0..a.len32() {
+			let item = a.get32(s, i).and_then(|t| {
+				let t = t.expect("in bounds");
+				T::from_untyped(s, t).with_description(|| format!("parsing elem <{i}>"))
+			})?;
+			out.push(item);
+		}
+		Ok(out)
 	}
 }
 
@@ -525,52 +435,57 @@ where
 {
 	const TYPE: &'static ComplexValType = &ComplexValType::AttrsOf(V::TYPE);
 }
-impl<K, V> IntoUntyped for BTreeMap<K, V>
+impl<'s, K, V> IntoUntyped<'s> for BTreeMap<K, V>
 where
-	K: Typed + Ord + IntoUntyped,
-	V: Typed + IntoUntyped,
+	K: Typed + Ord + IntoUntyped<'s>,
+	V: Typed + IntoUntyped<'s>,
 {
-	fn into_untyped(typed: Self) -> Result<Val> {
-		let mut out = ObjValueBuilder::with_capacity(typed.len());
-		for (k, v) in typed {
-			let key = K::into_untyped(k)?;
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		let mut out = LocalObjBuilder::with_capacity(self.len());
+		for (k, v) in self {
+			let key = k.into_untyped(s)?;
 			let Some(key) = key.as_str() else {
 				bail!("map key should serialize to string");
 			};
-			let value = V::into_untyped(v)?;
+			let value = v.into_untyped(s)?;
 			out.field(key.into_flat()).value(value);
 		}
-		Ok(Val::Obj(out.build()))
+		Ok(LocalVal::Obj(out.build(s)))
 	}
 }
-impl<K, V> FromUntyped for BTreeMap<K, V>
+impl<'s, K, V> FromUntyped<'s> for BTreeMap<K, V>
 where
-	K: FromUntyped + Ord,
-	V: FromUntyped,
+	K: FromUntyped<'s> + Ord,
+	V: FromUntyped<'s>,
 {
-	fn from_untyped(value: Val) -> Result<Self> {
-		Self::TYPE.check(&value)?;
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		Self::TYPE.check(s, &value)?;
 		let obj = value.as_obj().expect("typecheck should fail");
 
 		let mut out = Self::new();
 		if V::wants_lazy() {
 			for key in obj.fields_ex(
+				s,
 				false,
 				#[cfg(feature = "exp-preserve-order")]
 				false,
 			) {
-				let value = obj.get_lazy(key.clone()).expect("field exists");
-				let value = V::from_lazy_untyped(value)?;
-				let key = K::from_untyped(Val::Str(key.into()))?;
+				let value = obj.get_lazy(s, key.clone()).expect("field exists");
+				let value = V::from_lazy_untyped(s, value)?;
+				let key = K::from_untyped(s, LocalVal::Str(key.into()))?;
 				let _ = out.insert(key, value);
 			}
 		} else {
-			for (key, value) in obj.iter(
+			for key in obj.fields(
+				s,
 				#[cfg(feature = "exp-preserve-order")]
 				false,
 			) {
-				let key = K::from_untyped(Val::Str(key.into()))?;
-				let value = V::from_untyped(value?)?;
+				let value = obj
+					.get(s, key.clone())?
+					.expect("iterating over keys, field exists");
+				let key = K::from_untyped(s, LocalVal::Str(key.into()))?;
+				let value = V::from_untyped(s, value)?;
 				let _ = out.insert(key, value);
 			}
 		}
@@ -578,23 +493,23 @@ where
 	}
 }
 
-impl Typed for Val {
+impl Typed for LocalVal<'_> {
 	const TYPE: &'static ComplexValType = &ComplexValType::Any;
 }
-impl IntoUntyped for &Val {
+impl<'s> IntoUntyped<'s> for &LocalVal<'s> {
 	#[inline]
-	fn into_untyped(typed: Self) -> Result<Val> {
-		Ok(typed.clone())
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(self.clone())
 	}
 }
-impl IntoUntyped for Val {
+impl<'s> IntoUntyped<'s> for LocalVal<'s> {
 	#[inline]
-	fn into_untyped(typed: Self) -> Result<Val> {
-		Ok(typed)
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(self)
 	}
 }
-impl FromUntyped for Val {
-	fn from_untyped(untyped: Val) -> Result<Self> {
+impl<'s> FromUntyped<'s> for LocalVal<'s> {
+	fn from_untyped(_s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self> {
 		Ok(untyped)
 	}
 }
@@ -606,9 +521,9 @@ where
 {
 	const TYPE: &'static ComplexValType = &ComplexValType::Any;
 }
-impl<T: IntoUntyped> IntoUntypedResult for Result<T> {
-	fn into_untyped_result(typed: Self) -> Result<Val> {
-		typed.map(T::into_untyped)?
+impl<'s, T: IntoUntyped<'s>> IntoUntypedResult<'s> for Result<T> {
+	fn into_untyped_result(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		self?.into_untyped(s)
 	}
 }
 
@@ -617,31 +532,32 @@ impl Typed for IBytes {
 	const TYPE: &'static ComplexValType =
 		&ComplexValType::ArrayRef(&ComplexValType::BoundedNumber(Some(0.0), Some(255.0)));
 }
-impl IntoUntyped for &IBytes {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::arr(value.clone()))
+impl<'s> IntoUntyped<'s> for &IBytes {
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Arr(LocalArr::new(s, self.clone())))
 	}
 }
-impl IntoUntyped for IBytes {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::arr(value))
+impl<'s> IntoUntyped<'s> for IBytes {
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Arr(LocalArr::new(s, self)))
 	}
 }
-impl FromUntyped for IBytes {
-	fn from_untyped(value: Val) -> Result<Self> {
-		let Val::Arr(a) = &value else {
-			<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for IBytes {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		let LocalVal::Arr(a) = &value else {
+			<Self as Typed>::TYPE.check(s, &value)?;
 			unreachable!()
 		};
 		if let Some(bytes) = a.as_any().downcast_ref::<IBytes>() {
 			return Ok(bytes.clone());
 		}
-		<Self as Typed>::TYPE.check(&value)?;
+		<Self as Typed>::TYPE.check(s, &value)?;
 		// Any::downcast_ref::<ByteArray>(&a);
 		let mut out = Vec::with_capacity(a.len());
-		for e in a.iter() {
-			let r = e?;
-			out.push(u8::from_untyped(r)?);
+		for i in 0..a.len32() {
+			scope!(let c, s);
+			let r = a.get32(c, i)?.expect("in bounds");
+			out.push(u8::from_untyped(c, r)?);
 		}
 		Ok(out.as_slice().into())
 	}
@@ -651,14 +567,14 @@ pub struct M1;
 impl Typed for M1 {
 	const TYPE: &'static ComplexValType = &ComplexValType::BoundedNumber(Some(-1.0), Some(-1.0));
 }
-impl IntoUntyped for &M1 {
-	fn into_untyped(_: Self) -> Result<Val> {
-		Ok(Val::Num(NumValue::new(-1.0).expect("finite")))
+impl<'s> IntoUntyped<'s> for &M1 {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(NumValue::new(-1.0).expect("finite")))
 	}
 }
-impl FromUntyped for M1 {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for M1 {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		Ok(Self)
 	}
 }
@@ -675,28 +591,28 @@ macro_rules! decl_either {
 		{
 			const TYPE: &'static ComplexValType = &ComplexValType::UnionRef(&[$($id::TYPE),*]);
 		}
-		impl<$($id),*> IntoUntyped for $name<$($id),*>
+		impl<'s, $($id),*> IntoUntyped<'s> for $name<$($id),*>
 		where
-			$($id: Typed + IntoUntyped,)*
+			$($id: Typed + IntoUntyped<'s>,)*
 		{
-			fn into_untyped(value: Self) -> Result<Val> {
-				match value {$(
-					$name::$id(v) => $id::into_untyped(v)
+			fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+				match self {$(
+					$name::$id(v) => v.into_untyped(s)
 				),*}
 			}
 		}
 
-		impl<$($id),*> FromUntyped for $name<$($id),*>
+		impl<'s, $($id),*> FromUntyped<'s> for $name<$($id),*>
 		where
-			$($id: Typed + FromUntyped,)*
+			$($id: Typed + FromUntyped<'s>,)*
 		{
-			fn from_untyped(value: Val) -> Result<Self> {
+			fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
 				$(
-					if $id::TYPE.check(&value).is_ok() {
-						$id::from_untyped(value).map(Self::$id)
+					if $id::TYPE.check(s, &value).is_ok() {
+						$id::from_untyped(s, value).map(Self::$id)
 					} else
 				)* {
-					<Self as Typed>::TYPE.check(&value)?;
+					<Self as Typed>::TYPE.check(s, &value)?;
 					unreachable!()
 				}
 			}
@@ -726,55 +642,55 @@ pub use Either;
 
 pub type MyType = Either![u32, f64, String];
 
-impl Typed for ArrValue {
+impl Typed for LocalArr<'_> {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Arr);
 }
-impl IntoUntyped for ArrValue {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::Arr(value))
+impl<'s> IntoUntyped<'s> for LocalArr<'s> {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Arr(self))
 	}
 }
-impl FromUntyped for ArrValue {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for LocalArr<'s> {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Arr(a) => Ok(a),
+			LocalVal::Arr(a) => Ok(a),
 			_ => unreachable!(),
 		}
 	}
 }
 
-impl Typed for FuncVal {
+impl Typed for LocalFunc<'_> {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Func);
 }
-impl IntoUntyped for FuncVal {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::Func(value))
+impl<'s> IntoUntyped<'s> for LocalFunc<'s> {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Func(self))
 	}
 }
-impl FromUntyped for FuncVal {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for LocalFunc<'s> {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Func(a) => Ok(a),
+			LocalVal::Func(a) => Ok(a),
 			_ => unreachable!(),
 		}
 	}
 }
 
-impl Typed for ObjValue {
+impl Typed for LocalObj<'_> {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Obj);
 }
-impl IntoUntyped for ObjValue {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::Obj(value))
+impl<'s> IntoUntyped<'s> for LocalObj<'s> {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Obj(self))
 	}
 }
-impl FromUntyped for ObjValue {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for LocalObj<'s> {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Obj(a) => Ok(a),
+			LocalVal::Obj(a) => Ok(a),
 			_ => unreachable!(),
 		}
 	}
@@ -783,43 +699,43 @@ impl FromUntyped for ObjValue {
 impl Typed for bool {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Bool);
 }
-impl IntoUntyped for &bool {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::Bool(*value))
+impl<'s> IntoUntyped<'s> for &bool {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Bool(*self))
 	}
 }
-impl IntoUntyped for bool {
-	fn into_untyped(value: Self) -> Result<Val> {
-		Ok(Val::Bool(value))
+impl<'s> IntoUntyped<'s> for bool {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Bool(self))
 	}
 }
-impl FromUntyped for bool {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for bool {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		match value {
-			Val::Bool(a) => Ok(a),
+			LocalVal::Bool(a) => Ok(a),
 			_ => unreachable!(),
 		}
 	}
 }
 
-impl Typed for IndexableVal {
+impl Typed for IndexableVal<'_> {
 	const TYPE: &'static ComplexValType = &ComplexValType::UnionRef(&[
 		&ComplexValType::Simple(ValType::Arr),
 		&ComplexValType::Simple(ValType::Str),
 	]);
 }
-impl IntoUntyped for IndexableVal {
-	fn into_untyped(value: Self) -> Result<Val> {
-		match value {
-			Self::Str(s) => Ok(Val::string(s)),
-			Self::Arr(a) => Ok(Val::Arr(a)),
+impl<'s> IntoUntyped<'s> for IndexableVal<'s> {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		match self {
+			Self::Str(s) => Ok(LocalVal::string(s)),
+			Self::Arr(a) => Ok(LocalVal::Arr(a)),
 		}
 	}
 }
-impl FromUntyped for IndexableVal {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for IndexableVal<'s> {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		value.into_indexable()
 	}
 }
@@ -827,19 +743,19 @@ impl FromUntyped for IndexableVal {
 impl Typed for () {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Null);
 }
-impl IntoUntyped for &() {
-	fn into_untyped((): Self) -> Result<Val> {
-		Ok(Val::Null)
+impl<'s> IntoUntyped<'s> for &() {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Null)
 	}
 }
-impl IntoUntyped for () {
-	fn into_untyped((): Self) -> Result<Val> {
-		Ok(Val::Null)
+impl<'s> IntoUntyped<'s> for () {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Null)
 	}
 }
-impl FromUntyped for () {
-	fn from_untyped(value: Val) -> Result<Self> {
-		<Self as Typed>::TYPE.check(&value)?;
+impl<'s> FromUntyped<'s> for () {
+	fn from_untyped(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<Self> {
+		<Self as Typed>::TYPE.check(s, &value)?;
 		Ok(())
 	}
 }
@@ -851,23 +767,23 @@ where
 	const TYPE: &'static ComplexValType =
 		&ComplexValType::UnionRef(&[&ComplexValType::Simple(ValType::Null), T::TYPE]);
 }
-impl<T> IntoUntyped for Option<T>
+impl<'s, T> IntoUntyped<'s> for Option<T>
 where
-	T: Typed + IntoUntyped,
+	T: Typed + IntoUntyped<'s>,
 {
-	fn into_untyped(typed: Self) -> Result<Val> {
-		typed.map_or_else(|| Ok(Val::Null), |v| T::into_untyped(v))
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		self.map_or_else(|| Ok(LocalVal::Null), |v| v.into_untyped(s))
 	}
 }
-impl<T> FromUntyped for Option<T>
+impl<'s, T> FromUntyped<'s> for Option<T>
 where
-	T: Typed + FromUntyped,
+	T: Typed + FromUntyped<'s>,
 {
-	fn from_untyped(untyped: Val) -> Result<Self> {
-		if matches!(untyped, Val::Null) {
+	fn from_untyped(s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self> {
+		if matches!(untyped, LocalVal::Null) {
 			Ok(None)
 		} else {
-			T::from_untyped(untyped).map(Some)
+			T::from_untyped(s, untyped).map(Some)
 		}
 	}
 }
@@ -875,16 +791,16 @@ where
 impl Typed for NumValue {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Num);
 }
-impl IntoUntyped for &NumValue {
-	fn into_untyped(typed: Self) -> Result<Val> {
-		Ok(Val::Num(*typed))
+impl<'s> IntoUntyped<'s> for &NumValue {
+	fn into_untyped(self, _s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		Ok(LocalVal::Num(*self))
 	}
 }
-impl FromUntyped for NumValue {
-	fn from_untyped(untyped: Val) -> Result<Self> {
-		Self::TYPE.check(&untyped)?;
+impl<'s> FromUntyped<'s> for NumValue {
+	fn from_untyped(s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self> {
+		Self::TYPE.check(s, &untyped)?;
 		match untyped {
-			Val::Num(v) => Ok(v),
+			LocalVal::Num(v) => Ok(v),
 			_ => unreachable!(),
 		}
 	}
@@ -899,14 +815,14 @@ impl Codepoint {
 impl Typed for Codepoint {
 	const TYPE: &'static ComplexValType = u32::TYPE;
 }
-impl IntoUntyped for Codepoint {
-	fn into_untyped(typed: Self) -> Result<Val> {
-		u32::into_untyped(typed.0)
+impl<'s> IntoUntyped<'s> for Codepoint {
+	fn into_untyped(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		self.0.into_untyped(s)
 	}
 }
-impl FromUntyped for Codepoint {
-	fn from_untyped(untyped: Val) -> Result<Self> {
-		u32::from_untyped(untyped)
+impl<'s> FromUntyped<'s> for Codepoint {
+	fn from_untyped(s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self> {
+		u32::from_untyped(s, untyped)
 			.description("invalid codepoint value")
 			.map(Self)
 	}

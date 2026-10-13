@@ -8,7 +8,8 @@ use bumpalo::Bump;
 use clap::{Parser, ValueEnum};
 use jrsonnet_cli::MiscOpts;
 use jrsonnet_evaluator::{FileImportResolver, ImportResolver};
-use jrsonnet_ir::{IStr, SourcePath, visit::Visitor};
+use jrsonnet_gc::IStr;
+use jrsonnet_ir::{SourcePath, visit::Visitor};
 use jrsonnet_pack::{bundle_onefile, bundle_playground};
 
 #[derive(Parser)]

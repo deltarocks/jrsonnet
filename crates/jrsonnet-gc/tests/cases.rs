@@ -94,7 +94,7 @@ fn cell_borrow_during_with_mut() {
 #[test]
 #[allow(clippy::float_cmp)]
 fn unrooted_objects_move() {
-	use common::{ArrRooted, ValRooted};
+	use common::{ArrRooted, StackValRooted};
 	use jrsonnet_gc::{Local, scope};
 	let _serial = serial();
 	heap(true).scope(|s| {
@@ -103,19 +103,21 @@ fn unrooted_objects_move() {
 		for i in 0..4u32 {
 			scope!(let c, s);
 			let inner = c.alloc(ArrRooted {
-				items: vec![ValRooted::Num(f64::from(i))],
+				items: vec![StackValRooted::Num(f64::from(i))],
 			});
-			holder.items.push(ValRooted::Arr(inner));
+			holder.items.push(StackValRooted::Arr(inner));
 			before.push(Local::addr(inner));
 		}
 		let _ = s.alloc(ArrRooted { items: vec![] });
 		s.collect();
 		for (i, addr) in (0..4u32).zip(before) {
-			let Some(ValRooted::Arr(after)) = holder.items.get(i as usize, s) else {
+			let Some(StackValRooted::Arr(after)) = holder.items.get(i as usize, s) else {
 				panic!("expected array");
 			};
 			assert_ne!(Local::addr(after), addr);
-			assert!(matches!(after.items.get(0, s), Some(ValRooted::Num(n)) if n == f64::from(i)));
+			assert!(
+				matches!(after.items.get(0, s), Some(StackValRooted::Num(n)) if n == f64::from(i))
+			);
 		}
 	});
 }

@@ -1,164 +1,191 @@
-use std::{
-	cell::{Cell, OnceCell, RefCell},
-	clone::Clone,
-	fmt::{self, Debug},
-};
+use std::fmt::{self, Debug};
 
-use educe::Educe;
-use jrsonnet_gcmodule::{Cc, Trace};
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::{
+	IStr, InlineSlots, Local, Member, OptMember, RootClone as _, Rootable as _, Scope, Trace,
+};
 
 use crate::{
-	Result, SupThis, Thunk, Val,
+	HeapOptSupThis, LocalVal, OptSupThis, Result, SupThis, Thunk,
 	analyze::{CaptureSlot, ClosureShape, LSlot, LocalId, LocalSlot},
-	bail, error,
+	error,
 	error::ErrorKind::*,
+	val::HeapThunk,
 };
 
-#[derive(Debug, Trace, Clone, Educe)]
-#[educe(PartialEq)]
-pub struct Context(#[educe(PartialEq(method = Cc::ptr_eq))] pub(crate) Cc<ContextInternal>);
+#[derive(Trace)]
+#[gc(rooted_derive(Clone, Copy))]
+pub struct HeapContext(Member<ContextInternal>);
+
+impl Debug for Context<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let head = self.0.head();
+		f.debug_struct("Context")
+			.field("packed", &head.captures.is_some())
+			.field("sup_this", &head.sup_this.is_some())
+			.finish_non_exhaustive()
+	}
+}
+
+impl PartialEq for Context<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		Local::ptr_eq(self.0, other.0)
+	}
+}
+
+pub type ContextInternal = InlineSlots<ContextHead, HeapThunk>;
+
+pub type Captures = InlineSlots<(), HeapThunk>;
 
 #[derive(Trace)]
-pub(crate) struct ContextInternal {
-	/// Immutable, packed at closure-create time.
-	pub(crate) captures: Cc<Vec<Thunk<Val>>>,
-	/// Filled during closure initialization
-	pub(crate) locals: Cc<LocalsFrame>,
-	pub(crate) sup_this: Option<SupThis>,
+pub struct ContextHead {
+	captures: OptMember<Captures>,
+	locals: OptMember<ContextInternal>,
+	sup_this: HeapOptSupThis,
+	n_captures: u32,
 }
 
-impl Debug for ContextInternal {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("ContextInternal")
-			.field("captures", &self.captures.len())
-			.field("locals", &self.locals)
-			.field("sup_this", &self.sup_this.is_some())
-			.finish()
+/// Letrec/function/object/for frames - slots are filled during frame setup
+pub struct LocalsFrame<'a> {
+	ctx: &'a ContextInternal,
+}
+
+impl LocalsFrame<'_> {
+	pub fn set(&self, slot: LocalSlot, value: Thunk<'_>) {
+		let base = self.ctx.head().n_captures as usize;
+		self.ctx
+			.set(base + slot.0 as usize, value)
+			.map_err(|_| ())
+			.expect("slot already filled");
 	}
 }
 
-#[derive(Trace, Debug)]
-pub(crate) struct IterFrame {
-	slots: Vec<RefCell<Option<Thunk<Val>>>>,
-	captured: Cell<bool>,
-}
-impl IterFrame {
-	pub fn new(n: u16) -> IterFrame {
-		let cells: Vec<RefCell<Option<Thunk<Val>>>> = (0..n).map(|_| RefCell::new(None)).collect();
-		IterFrame {
-			slots: cells,
-			captured: Cell::new(false),
-		}
-	}
-	pub fn set(&self, slot: LocalSlot, value: Thunk<Val>) {
-		*self.slots[slot.0 as usize].borrow_mut() = Some(value);
-	}
-}
-
-#[derive(Trace, Debug)]
-pub(crate) enum LocalsFrame {
-	Once1(OnceCell<Thunk<Val>>),
-	/// Letrec/function/object/for frames - slots are filled during frame setup
-	Once(Vec<OnceCell<Thunk<Val>>>),
-	/// Comp-eager fast-path, cells are reset per iteration for the unique frames (i.e for the non-capturing thunks)
-	Iter(IterFrame),
-}
-impl LocalsFrame {
-	pub fn set(&self, slot: LocalSlot, value: Thunk<Val>) {
-		match self {
-			LocalsFrame::Once1(cell) => {
-				debug_assert_eq!(slot.0, 0, "Once1 only holds slot 0");
-				cell.set(value)
-					.map_err(|_| ())
-					.expect("slot already filled");
-			}
-			LocalsFrame::Once(cells) => {
-				cells[slot.0 as usize]
-					.set(value)
-					.map_err(|_| ())
-					.expect("slot already filled");
-			}
-			LocalsFrame::Iter(_) => unreachable!("iter frame has different constructors"),
-		}
-	}
-}
-
-impl LocalsFrame {
-	pub(crate) fn new_once(n: u16) -> Cc<Self> {
-		if n == 1 {
-			return Cc::new(Self::Once1(OnceCell::new()));
-		}
-		let cells: Vec<OnceCell<Thunk<Val>>> = (0..n).map(|_| OnceCell::new()).collect();
-		Cc::new(Self::Once(cells))
-	}
-}
-
-pub(crate) struct IterContext {
-	context: Context,
-}
-impl IterContext {
-	pub(crate) fn create(&self, build: impl FnOnce(&IterFrame)) -> Result<Context> {
-		if !Cc::is_unique(&self.context.0.locals) {
-			bail!(EagerCompspecCaptured);
-		}
-		let LocalsFrame::Iter(frame) = &*self.context.0.locals else {
-			unreachable!("IterContext is only created for Iter ctx");
-		};
-		if frame.captured.get() {
-			bail!(EagerCompspecCaptured);
-		}
-		build(frame);
-		Ok(self.context.clone())
-	}
-}
-
-#[derive(Trace, Clone)]
-pub(crate) struct PackedContext {
-	captures: Cc<Vec<Thunk<Val>>>,
+#[derive(Trace)]
+#[gc(rooted_derive(Clone, Copy))]
+pub struct HeapPackedContext {
+	captures: Member<Captures>,
 	n_locals: u16,
 }
-impl PackedContext {
-	pub fn enter(self, sup_this: SupThis, build: impl FnOnce(&LocalsFrame, &Context)) -> Context {
-		let locals = LocalsFrame::new_once(self.n_locals);
-		let val = Context(Cc::new(ContextInternal {
-			captures: self.captures,
-			locals,
-			sup_this: Some(sup_this),
-		}));
-		build(&val.0.locals, &val);
-		val
-	}
-}
-#[derive(Trace, Clone, Educe, Debug)]
-#[educe(PartialEq)]
-pub(crate) struct PackedContextSupThis {
-	#[educe(PartialEq(method = Cc::ptr_eq))]
-	captures: Cc<Vec<Thunk<Val>>>,
-	n_locals: u16,
-	sup_this: Option<SupThis>,
-}
-impl PackedContextSupThis {
-	pub fn enter(self, build: impl FnOnce(&LocalsFrame, &Context)) -> Context {
-		let locals = LocalsFrame::new_once(self.n_locals);
-		let val = Context(Cc::new(ContextInternal {
-			captures: self.captures.clone(),
-			locals,
-			sup_this: self.sup_this,
-		}));
-		build(&val.0.locals, &val);
-		val
+
+impl<'s> PackedContext<'s> {
+	pub fn enter(
+		self,
+		s: &mut Scope<'s>,
+		sup_this: SupThis<'s>,
+		build: impl FnOnce(&mut Scope<'s>, &LocalsFrame, Context<'s>),
+	) -> Context<'s> {
+		enter_frame(
+			s,
+			self.captures,
+			self.n_locals,
+			OptSupThis::new(Some(sup_this)),
+			build,
+		)
 	}
 }
 
-impl Context {
+#[derive(Trace)]
+#[gc(rooted_derive(Clone, Copy))]
+pub struct HeapPackedContextSupThis {
+	captures: Member<Captures>,
+	n_locals: u16,
+	sup_this: HeapOptSupThis,
+}
+
+impl PartialEq for PackedContextSupThis<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		Local::ptr_eq(self.captures, other.captures)
+	}
+}
+
+impl<'s> PackedContextSupThis<'s> {
+	pub fn enter(
+		self,
+		s: &mut Scope<'s>,
+		build: impl FnOnce(&mut Scope<'s>, &LocalsFrame, Context<'s>),
+	) -> Context<'s> {
+		enter_frame(s, self.captures, self.n_locals, self.sup_this, build)
+	}
+}
+
+unsafe fn alloc_context<'s>(
+	s: &mut Scope<'s>,
+	n_captures: u32,
+	n_locals: usize,
+	head: impl FnOnce(&Scope<'s>) -> ContextHead,
+	mut capture: impl FnMut(&Scope<'s>, usize) -> HeapThunk,
+) -> Context<'s> {
+	let n_captures = n_captures as usize;
+	Context(unsafe {
+		s.alloc_slots(n_captures + n_locals, head, |s, i| {
+			(i < n_captures).then(|| capture(s, i))
+		})
+	})
+}
+
+fn enter_frame<'s>(
+	s: &mut Scope<'s>,
+	captures: Local<'s, Captures>,
+	n_locals: u16,
+	sup_this: OptSupThis<'s>,
+	build: impl FnOnce(&mut Scope<'s>, &LocalsFrame, Context<'s>),
+) -> Context<'s> {
+	let ctx = unsafe {
+		alloc_context(
+			s,
+			0,
+			usize::from(n_locals),
+			|_| ContextHead {
+				captures: OptMember::unroot(Some(captures)),
+				locals: OptMember::none(),
+				sup_this: HeapOptSupThis::unroot(sup_this),
+				n_captures: 0,
+			},
+			|_, _| unreachable!("packed contexts have no inline captures"),
+		)
+	};
+	build(
+		s,
+		&LocalsFrame {
+			ctx: Local::into_ref(ctx.0),
+		},
+		ctx,
+	);
+	ctx
+}
+
+impl<'s> Context<'s> {
 	#[inline]
-	pub fn slot(&self, slot: LSlot) -> Thunk<Val> {
+	pub fn slot(self, s: &Scope<'s>, slot: LSlot) -> Thunk<'s> {
 		match slot {
-			LSlot::Local(i) => self.local(i),
-			LSlot::Capture(i) => self.capture(i),
+			LSlot::Local(i) => self.local(s, i),
+			LSlot::Capture(i) => self.capture(s, i),
 		}
 	}
+
+	fn heap_slot<'a>(self, s: &'a Scope<'s>, slot: LSlot) -> &'a HeapThunk {
+		let inner: &'a ContextInternal = Local::into_ref(self.0);
+		let head = inner.head();
+		match slot {
+			LSlot::Local(i) => {
+				let owner = head.locals.get(s).unwrap_or(inner);
+				owner
+					.get(owner.head().n_captures as usize + i.0 as usize)
+					.expect("local read before letrec init")
+			}
+			LSlot::Capture(i) => head
+				.captures
+				.get(s)
+				.map_or_else(|| inner.get(i.0 as usize), |pack| pack.get(i.0 as usize))
+				.expect("captures are filled on creation"),
+		}
+	}
+
+	/// Evaluate a slot, without rooting the thunk itself.
+	#[inline]
+	pub fn slot_value(self, s: &mut Scope<'s>, slot: LSlot) -> Result<LocalVal<'s>> {
+		self.heap_slot(s, slot).read(s).finish(s)
+	}
+
 	/// Read a local slot from the shared locals frame.
 	///
 	/// # Panics
@@ -167,38 +194,22 @@ impl Context {
 	/// before the first read. A panic indicates an analyzer/runtime
 	/// invariant violation, not a user error.
 	#[inline]
-	pub fn local(&self, slot: LocalSlot) -> Thunk<Val> {
-		match &*self.0.locals {
-			LocalsFrame::Once1(cell) => {
-				debug_assert_eq!(slot.0, 0, "Once1 only holds slot 0");
-				cell.get().expect("local read before letrec init").clone()
-			}
-			LocalsFrame::Once(cells) => cells[slot.0 as usize]
-				.get()
-				.expect("local read before letrec init")
-				.clone(),
-			LocalsFrame::Iter(cells) => cells.slots[slot.0 as usize]
-				.borrow()
-				.as_ref()
-				.expect("iter local read before iteration filled it")
-				.clone(),
-		}
+	pub fn local(self, s: &Scope<'s>, slot: LocalSlot) -> Thunk<'s> {
+		self.heap_slot(s, LSlot::Local(slot)).root(s)
 	}
 
 	/// Read a captured slot from this closure's capture pack.
 	#[inline]
-	pub fn capture(&self, slot: CaptureSlot) -> Thunk<Val> {
-		(*self.0.captures)[slot.0 as usize].clone()
+	pub fn capture(self, s: &Scope<'s>, slot: CaptureSlot) -> Thunk<'s> {
+		self.heap_slot(s, LSlot::Capture(slot)).root(s)
 	}
 
-	pub fn sup_this(&self) -> Option<&SupThis> {
-		self.0.sup_this.as_ref()
+	pub fn sup_this(self, s: &Scope<'s>) -> Option<SupThis<'s>> {
+		self.0.head().sup_this.root(s).get()
 	}
 
-	pub fn try_sup_this(&self) -> Result<SupThis> {
-		self.0
-			.sup_this
-			.clone()
+	pub fn try_sup_this(self, s: &Scope<'s>) -> Result<SupThis<'s>> {
+		self.sup_this(s)
 			.ok_or_else(|| error!(CantUseSelfSupOutsideOfObject))
 	}
 
@@ -206,87 +217,130 @@ impl Context {
 	/// fresh Once locals frame in declaration order. Used once at
 	/// program entry to construct the context the analyzed root LIR
 	/// runs against.
-	pub(crate) fn root(externals: Vec<Thunk<Val>>) -> Self {
-		let n: u16 = externals
-			.len()
-			.try_into()
-			.expect("more than u16::MAX externals");
-		let cells: Vec<OnceCell<Thunk<Val>>> = externals
-			.into_iter()
-			.map(|t| {
-				let cell = OnceCell::new();
-				cell.set(t).map_err(|_| ()).expect("fresh cell");
-				cell
-			})
-			.collect();
-		debug_assert_eq!(cells.len(), n as usize);
-		let locals = Cc::new(LocalsFrame::Once(cells));
-		Self(Cc::new(ContextInternal {
-			captures: Cc::new(Vec::new()),
-			locals,
-			sup_this: None,
-		}))
-	}
-
-	pub(crate) fn pack_captures(&self, shape: &ClosureShape) -> PackedContext {
-		PackedContext {
-			captures: Cc::new(pack_captures(self, &shape.captures)),
-			n_locals: shape.n_locals,
-		}
-	}
-	pub(crate) fn pack_captures_sup_this(&self, shape: &ClosureShape) -> PackedContextSupThis {
-		PackedContextSupThis {
-			captures: Cc::new(pack_captures(self, &shape.captures)),
-			n_locals: shape.n_locals,
-			sup_this: self.0.sup_this.clone(),
-		}
-	}
-
-	pub(crate) fn enter_iter(
-		parent: &Context,
-		shape: &ClosureShape,
-		cb: impl FnOnce(IterContext) -> Result<()>,
-	) -> Result<()> {
-		let captures = Cc::new(pack_captures(parent, &shape.captures));
-		let locals = IterFrame::new(shape.n_locals);
-		cb(IterContext {
-			context: Self(Cc::new(ContextInternal {
-				captures,
-				locals: Cc::new(LocalsFrame::Iter(locals)),
-				sup_this: parent.0.sup_this.clone(),
-			})),
+	pub(crate) fn root(s: &mut Scope<'s>, externals: Vec<Thunk<'s>>) -> Self {
+		let mut externals = externals.into_iter();
+		Self(unsafe {
+			s.alloc_slots(
+				externals.len(),
+				|_| ContextHead {
+					captures: OptMember::none(),
+					locals: OptMember::none(),
+					sup_this: HeapOptSupThis::unroot(OptSupThis::new(None)),
+					n_captures: 0,
+				},
+				|_, _| externals.next().map(|t| HeapThunk::unroot(t)),
+			)
 		})
 	}
 
-	pub(crate) fn enter_using(parent: &Context, shape: &ClosureShape) -> Self {
+	pub(crate) fn enter_frame(
+		self,
+		s: &mut Scope<'s>,
+		shape: &ClosureShape,
+		build: impl FnOnce(&mut Scope<'s>, &LocalsFrame, Self),
+	) -> Self {
+		let ctx = unsafe {
+			alloc_context(
+				s,
+				capture_count(&shape.captures),
+				usize::from(shape.n_locals),
+				|_| ContextHead {
+					captures: OptMember::none(),
+					locals: OptMember::none(),
+					sup_this: self.copy_sup_this(),
+					n_captures: capture_count(&shape.captures),
+				},
+				|s, i| self.copy_slot(s, shape.captures[i]),
+			)
+		};
+		build(
+			s,
+			&LocalsFrame {
+				ctx: Local::into_ref(ctx.0),
+			},
+			ctx,
+		);
+		ctx
+	}
+
+	pub(crate) fn pack_captures(
+		self,
+		s: &mut Scope<'s>,
+		shape: &ClosureShape,
+	) -> PackedContext<'s> {
+		PackedContext {
+			captures: self.pack(s, &shape.captures),
+			n_locals: shape.n_locals,
+		}
+	}
+	pub(crate) fn pack_captures_sup_this(
+		self,
+		s: &mut Scope<'s>,
+		shape: &ClosureShape,
+	) -> PackedContextSupThis<'s> {
+		PackedContextSupThis {
+			captures: self.pack(s, &shape.captures),
+			n_locals: shape.n_locals,
+			sup_this: OptSupThis::new(self.sup_this(s)),
+		}
+	}
+
+	unsafe fn copy_slot(self, s: &Scope<'s>, src: LSlot) -> HeapThunk {
+		unsafe { self.heap_slot(s, src).copy_unrooted() }
+	}
+
+	unsafe fn copy_sup_this(self) -> HeapOptSupThis {
+		unsafe { self.0.head().sup_this.copy_unrooted() }
+	}
+
+	fn pack(self, s: &mut Scope<'s>, sources: &[LSlot]) -> Local<'s, Captures> {
+		unsafe {
+			s.alloc_slots(
+				sources.len(),
+				|_| (),
+				|s, i| Some(self.copy_slot(s, sources[i])),
+			)
+		}
+	}
+
+	pub(crate) fn enter_using(self, s: &mut Scope<'s>, shape: &ClosureShape) -> Self {
 		debug_assert_eq!(shape.n_locals, 0);
 		if shape.captures.is_empty() {
-			if let LocalsFrame::Iter(i) = &*parent.0.locals {
-				i.captured.set(true);
-			}
 			// Value never uses captures, thus evaluating it against the parent gives the same result
-			return parent.clone();
+			return self;
 		}
-		let captures = Cc::new(pack_captures(parent, &shape.captures));
-		Self(Cc::new(ContextInternal {
-			captures,
-			locals: parent.0.locals.clone(),
-			sup_this: parent.0.sup_this.clone(),
-		}))
+		unsafe {
+			alloc_context(
+				s,
+				capture_count(&shape.captures),
+				0,
+				|_| ContextHead {
+					captures: OptMember::none(),
+					locals: if self.0.head().locals.is_some() {
+						self.0.head().locals.copy_unrooted()
+					} else {
+						OptMember::unroot(Some(self.0))
+					},
+					sup_this: self.copy_sup_this(),
+					n_captures: capture_count(&shape.captures),
+				},
+				|s, i| self.copy_slot(s, shape.captures[i]),
+			)
+		}
 	}
 }
 
-fn pack_captures(parent: &Context, sources: &[LSlot]) -> Vec<Thunk<Val>> {
-	sources.iter().map(|src| parent.slot(*src)).collect()
+fn capture_count(captures: &[LSlot]) -> u32 {
+	u32::try_from(captures.len()).expect("capture count fits u32")
 }
 
-pub struct InitialContextBuilder {
+pub struct InitialContextBuilder<'s> {
 	externals: Vec<(IStr, LocalId)>,
-	values: Vec<Thunk<Val>>,
+	values: Vec<Thunk<'s>>,
 	next_id: u32,
 }
 
-impl InitialContextBuilder {
+impl<'s> InitialContextBuilder<'s> {
 	pub(crate) fn new() -> Self {
 		Self {
 			externals: Vec::new(),
@@ -295,7 +349,7 @@ impl InitialContextBuilder {
 		}
 	}
 
-	pub fn bind(&mut self, name: impl Into<IStr>, value: Thunk<Val>) {
+	pub fn bind(&mut self, name: impl Into<IStr>, value: Thunk<'s>) {
 		let name = name.into();
 		let id = LocalId(self.next_id);
 		self.next_id += 1;
@@ -303,12 +357,12 @@ impl InitialContextBuilder {
 		self.values.push(value);
 	}
 
-	pub(crate) fn build(self) -> (Vec<(IStr, LocalId)>, Vec<Thunk<Val>>) {
+	pub(crate) fn build(self) -> (Vec<(IStr, LocalId)>, Vec<Thunk<'s>>) {
 		(self.externals, self.values)
 	}
 }
 
-impl Default for InitialContextBuilder {
+impl Default for InitialContextBuilder<'_> {
 	fn default() -> Self {
 		Self::new()
 	}

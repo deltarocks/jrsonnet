@@ -5,14 +5,9 @@ use std::{
 	ops::{Deref, RangeInclusive},
 };
 
-use jrsonnet_gcmodule::Acyclic;
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::Leaf;
 
-use crate::{
-	NumValue,
-	function::{FunctionSignature, ParamDefault, ParamName, ParamParse},
-	source::Source,
-};
+use crate::{NumValue, function::ParamName, source::Source};
 
 /// Field name in object/obj-comp definition.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,7 +19,7 @@ pub enum FieldName<'a> {
 }
 
 /// Field visibility in object/obj-comp/exp-object-iteration definition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 #[repr(u8)]
 pub enum Visibility {
 	/// `:` - normal visibility, visible by default, but inherits field visibility from `super`.
@@ -92,7 +87,7 @@ pub struct FieldMember<'a> {
 }
 
 /// Unary operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum UnaryOpType {
 	/// `+v`
 	Plus,
@@ -125,7 +120,7 @@ impl Display for UnaryOpType {
 /// ```jsonnet
 /// a + b
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum BinaryOpType {
 	/// `*`
 	Mul,
@@ -513,7 +508,7 @@ pub enum ObjBody<'a> {
 }
 
 /// Object identity reference: `self`, `super`, or `$`.#[derive(Debug, PartialEq, Eq, Clone, Copy, Acyclic)]
-#[derive(Debug, PartialEq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum IdentityKind {
 	/// `self` - renamed to `this` for easier usage in the code.
 	This,
@@ -575,7 +570,7 @@ pub struct BinaryOp<'a> {
 /// Import expression kind.
 ///
 /// `str` in `importstr "path"`.
-#[derive(Debug, PartialEq, Acyclic, Clone, Copy)]
+#[derive(Debug, PartialEq, Leaf, Clone, Copy)]
 pub enum ImportKind {
 	/// `import`
 	Normal,
@@ -749,7 +744,7 @@ impl Debug for Span {
 }
 
 /// A slice of source code, plus path and code itself. Contains begin byte offset, end byte offset.
-#[derive(Clone, PartialEq, Eq, Acyclic)]
+#[derive(Clone, PartialEq, Eq, Leaf)]
 #[repr(C)]
 pub struct SourceSpan(pub Source, pub u32, pub u32);
 impl SourceSpan {

@@ -1,5 +1,6 @@
 use hex::encode;
-use jrsonnet_evaluator::{IStr, function::builtin};
+use jrsonnet_evaluator::function::builtin;
+use jrsonnet_gc::IStr;
 
 #[builtin]
 pub fn builtin_md5(s: IStr) -> String {

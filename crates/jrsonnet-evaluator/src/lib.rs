@@ -7,15 +7,16 @@ extern crate self as jrsonnet_evaluator;
 mod arr;
 pub mod async_import;
 mod ctx;
-mod dynamic;
 pub mod error;
 mod evaluate;
 pub mod function;
 pub mod gc;
 mod import;
 mod integrations;
+pub mod lir;
 pub mod manifest;
 mod obj;
+mod owned;
 pub mod stack;
 pub mod stdlib;
 pub mod tla;
@@ -28,81 +29,36 @@ use std::{
 	cell::{RefCell, RefMut},
 	clone::Clone,
 	collections::hash_map::Entry,
-	fmt::{self, Debug},
 	marker::PhantomData,
 	rc::Rc,
 };
 
 use bumpalo::Bump;
 pub use ctx::*;
-pub use dynamic::*;
-pub use error::{Error, ErrorKind::*, Result, ResultExt, StackTraceElement};
+pub use error::{Error, ErrorKind::*, Result, ResultExt, StackTraceElement, SyntaxError};
 pub use evaluate::ensure_sufficient_stack;
 use function::CallLocation;
 pub use import::*;
-use jrsonnet_gcmodule::{Cc, Trace, cc_dyn};
-pub use jrsonnet_interner::{IBytes, IStr};
+pub use integrations::serde::{SerializeVal, ValSeed};
+use jrsonnet_gc::{GcVec, Global, IBytes, IStr, Local, RootClone as _, Scope, scope, with_scope};
 use jrsonnet_ir::Expr;
 pub use jrsonnet_ir::{
-	NumValue, Source, SourceDefaultIgnoreJpath, SourcePath, SourceUrl, SourceVirtual, Span,
+	NumValue, Source, SourceDefaultIgnoreJpath, SourcePath, SourceSpan, SourceUrl, SourceVirtual,
 };
 #[doc(hidden)]
 pub use jrsonnet_macros;
 pub use obj::*;
+pub use owned::{Arr, Func, MemberBuilder, Obj, ObjBuilder, Val, apply_tla};
 pub use rustc_hash;
 use rustc_hash::FxHashMap;
 use stack::check_depth;
-pub use tla::apply_tla;
-pub use val::{Thunk, Val};
+pub use tla::apply_tla_in;
+pub use val::{LocalVal, Thunk};
 
 pub mod analyze;
-
-cc_dyn!(
-	#[derive(Clone)]
-	CcUnbound<V>,
-	Unbound<Bound = V>
-);
-
-/// Thunk without bound `super`/`this`
-/// object inheritance may be overriden multiple times, and will be fixed only on field read
-pub trait Unbound: Trace {
-	/// Type of value after object context is bound
-	type Bound;
-	/// Create value bound to specified object context
-	fn bind(&self, sup_this: SupThis) -> Result<Self::Bound>;
-}
-
-/// Object fields may, or may not depend on `this`/`super`, this enum allows cheaper reuse of object-independent fields for native code
-/// Standard jsonnet fields are always unbound
-#[derive(Clone, Trace)]
-pub enum MaybeUnbound {
-	/// Value needs to be bound to `this`/`super`
-	Unbound(CcUnbound<Val>),
-	/// Value is object-independent
-	Bound(Thunk<Val>),
-	Const(Val),
-}
-
-impl Debug for MaybeUnbound {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "MaybeUnbound")
-	}
-}
-impl MaybeUnbound {
-	/// Attach object context to value, if required
-	pub fn evaluate(&self, sup_this: SupThis) -> Result<Val> {
-		match self {
-			Self::Unbound(v) => v.0.bind(sup_this),
-			Self::Bound(v) => Ok(v.evaluate()?),
-			Self::Const(v) => Ok(v.clone()),
-		}
-	}
-}
-
-cc_dyn!(CcContextInitializer, ContextInitializer);
 use self::analyze::analyze_root;
 use crate::{
-	gc::{GcVec, Global, Local, RootClone as _, Scope, WithCapacityExt as _, scope, with_scope},
+	gc::WithCapacityExt as _,
 	lir::{Code, Lir},
 	val::{HeapThunk, HeapVal},
 };
@@ -123,7 +79,12 @@ pub(crate) fn parse_jsonnet<'a>(
 pub trait ContextInitializer {
 	/// For composability: extend builder. May panic if this initialization is not supported,
 	/// and the context may only be created via `initialize`.
-	fn populate(&self, for_file: Source, builder: &mut InitialContextBuilder);
+	fn populate<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		for_file: Source,
+		builder: &mut InitialContextBuilder<'s>,
+	);
 	/// Allows upcasting from abstract to concrete context initializer.
 	/// jrsonnet by itself doesn't use this method, it is allowed for it to panic.
 	fn as_any(&self) -> &dyn Any;
@@ -132,8 +93,13 @@ impl<T> ContextInitializer for &T
 where
 	T: ContextInitializer,
 {
-	fn populate(&self, for_file: Source, builder: &mut InitialContextBuilder) {
-		(*self).populate(for_file, builder);
+	fn populate<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		for_file: Source,
+		builder: &mut InitialContextBuilder<'s>,
+	) {
+		(*self).populate(s, for_file, builder);
 	}
 
 	fn as_any(&self) -> &dyn Any {
@@ -143,7 +109,13 @@ where
 
 /// Context initializer which adds nothing.
 impl ContextInitializer for () {
-	fn populate(&self, _for_file: Source, _builder: &mut InitialContextBuilder) {}
+	fn populate<'s>(
+		&self,
+		_s: &mut Scope<'s>,
+		_for_file: Source,
+		_builder: &mut InitialContextBuilder<'s>,
+	) {
+	}
 	fn as_any(&self) -> &dyn Any {
 		self
 	}
@@ -153,9 +125,14 @@ impl<T> ContextInitializer for Option<T>
 where
 	T: ContextInitializer + 'static,
 {
-	fn populate(&self, for_file: Source, builder: &mut InitialContextBuilder) {
+	fn populate<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		for_file: Source,
+		builder: &mut InitialContextBuilder<'s>,
+	) {
 		if let Some(ctx) = self {
-			ctx.populate(for_file, builder);
+			ctx.populate(s, for_file, builder);
 		}
 	}
 
@@ -167,10 +144,10 @@ where
 macro_rules! impl_context_initializer {
 	($($gen:ident)*) => {
 		#[allow(non_snake_case)]
-		impl<$($gen: ContextInitializer + Trace,)*> ContextInitializer for ($($gen,)*) {
-			fn populate(&self, for_file: Source, builder: &mut InitialContextBuilder) {
+		impl<$($gen: ContextInitializer + 'static,)*> ContextInitializer for ($($gen,)*) {
+			fn populate<'s>(&self, s: &mut Scope<'s>, for_file: Source, builder: &mut InitialContextBuilder<'s>) {
 				let ($($gen,)*) = self;
-				$($gen.populate(for_file.clone(), builder);)*
+				$($gen.populate(s, for_file.clone(), builder);)*
 			}
 			fn as_any(&self) -> &dyn Any {
 				self
@@ -189,11 +166,10 @@ impl_context_initializer! {
 	A @ B C D E F G
 }
 
-#[derive(Trace)]
 struct FileData {
 	string: Option<IStr>,
 	bytes: Option<IBytes>,
-	evaluated: Option<Val>,
+	evaluated: Option<Global<HeapVal>>,
 
 	evaluating: bool,
 }
@@ -228,20 +204,19 @@ impl FileData {
 	}
 }
 
-#[derive(Trace)]
 pub struct EvaluationStateInternals {
 	/// Internal state
 	file_cache: RefCell<FxHashMap<SourcePath, FileData>>,
 	/// Context initializer, which will be used for imports and everything
 	/// [`NoopContextInitializer`] is used by default, most likely you want to have `jrsonnet-stdlib`
-	context_initializer: CcContextInitializer,
+	context_initializer: Rc<dyn ContextInitializer>,
 	/// Used to resolve file locations/contents
 	import_resolver: Rc<dyn ImportResolver>,
 }
 
 /// Maintains stack trace and import resolution
-#[derive(Clone, Trace)]
-pub struct State(Cc<EvaluationStateInternals>);
+#[derive(Clone)]
+pub struct State(Rc<EvaluationStateInternals>);
 
 thread_local! {
 	pub static DEFAULT_STATE: State = State::builder().build();
@@ -251,6 +226,14 @@ pub struct StateEnterGuard(PhantomData<()>);
 impl Drop for StateEnterGuard {
 	fn drop(&mut self) {
 		STATE.with_borrow_mut(|v| *v = None);
+	}
+}
+
+pub struct NestedStateGuard(Option<State>);
+impl Drop for NestedStateGuard {
+	fn drop(&mut self) {
+		let previous = self.0.take();
+		STATE.with_borrow_mut(|v| *v = previous);
 	}
 }
 
@@ -276,6 +259,9 @@ impl State {
 				None
 			}
 		})
+	}
+	pub fn enter_nested(&self) -> NestedStateGuard {
+		NestedStateGuard(STATE.with_borrow_mut(|v| v.replace(self.clone())))
 	}
 	/// Should only be called with path retrieved from [`resolve_path`], may panic otherwise
 	pub fn import_resolved_str(&self, path: SourcePath) -> Result<IStr> {
@@ -324,7 +310,11 @@ impl State {
 		Ok(file.bytes.as_ref().expect("just set").clone())
 	}
 	/// Should only be called with path retrieved from [`resolve_path`], may panic otherwise
-	pub fn import_resolved(&self, path: SourcePath) -> Result<Val> {
+	pub fn import_resolved_in<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		path: SourcePath,
+	) -> Result<LocalVal<'s>> {
 		let mut file_cache = self.file_cache();
 		let mut file = file_cache.entry(path.clone());
 
@@ -340,7 +330,7 @@ impl State {
 			}
 		};
 		if let Some(val) = &file.evaluated {
-			return Ok(val.clone());
+			return Ok(val.get(s).root(s));
 		}
 		let code = file
 			.get_string()
@@ -365,15 +355,21 @@ impl State {
 		file.evaluating = true;
 		// Dropping file cache guard here, as evaluation may use this map too
 		drop(file_cache);
-		let (externals, thunks) = self.create_default_context(file_name).build();
-		let report = analyze_root(&parsed, externals);
-		let res = if report.errored {
-			Err(StaticAnalysisError(report.diagnostics_list).into())
-		} else {
-			debug_assert_eq!(report.root_shape.n_locals as usize, thunks.len());
-			debug_assert!(report.root_shape.captures.is_empty());
-			let ctx = Context::root(thunks);
-			evaluate::evaluate(ctx, &report.lir)
+		let res = {
+			scope!(let c, s, escapable);
+			let (externals, thunks) = self.create_default_context(c, file_name.clone()).build();
+			let report = analyze_root(&parsed, file_name, externals);
+			drop(arena);
+			let r = if report.errored {
+				Err(StaticAnalysisError(report.diagnostics_list).into())
+			} else {
+				debug_assert_eq!(report.root_shape.n_locals as usize, thunks.len());
+				debug_assert!(report.root_shape.captures.is_empty());
+				let ctx = Context::root(c, thunks);
+				let code = c.alloc(report.code);
+				evaluate::evaluate(c, ctx, Lir::root(code))
+			};
+			c.escape::<Result<HeapVal, Error>>(r)
 		};
 
 		let mut file_cache = self.file_cache();
@@ -386,7 +382,8 @@ impl State {
 		file.evaluating = false;
 		match res {
 			Ok(v) => {
-				file.evaluated = Some(v.clone());
+				let evaluated = s.alloc(v.clone());
+				file.evaluated = Some(Global::new(s, evaluated));
 				Ok(v)
 			}
 			Err(e) => Err(e),
@@ -394,30 +391,40 @@ impl State {
 	}
 
 	/// Has same semantics as `import 'path'` called from `from` file
-	pub fn import_from(&self, from: &SourcePath, path: impl AsPathLike) -> Result<Val> {
+	pub fn import_from_in<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		from: &SourcePath,
+		path: impl AsPathLike,
+	) -> Result<LocalVal<'s>> {
 		let resolved = self.resolve_from(from, &path)?;
-		self.import_resolved(resolved)
+		self.import_resolved_in(s, resolved)
 	}
-	pub fn import(&self, path: impl AsPathLike) -> Result<Val> {
+	pub fn import_in<'s>(&self, s: &mut Scope<'s>, path: impl AsPathLike) -> Result<LocalVal<'s>> {
 		let resolved = self.resolve_from_default(&path)?;
-		self.import_resolved(resolved)
+		self.import_resolved_in(s, resolved)
 	}
 
 	/// Creates context with all passed global variables
-	pub fn create_default_context(&self, source: Source) -> InitialContextBuilder {
-		self.create_default_context_with(source, &())
+	pub fn create_default_context<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		source: Source,
+	) -> InitialContextBuilder<'s> {
+		self.create_default_context_with(s, source, &())
 	}
 
 	/// Creates context with all passed global variables, calling custom modifier
-	pub fn create_default_context_with(
+	pub fn create_default_context_with<'s>(
 		&self,
+		s: &mut Scope<'s>,
 		source: Source,
 		context_initializer: &dyn ContextInitializer,
-	) -> InitialContextBuilder {
+	) -> InitialContextBuilder<'s> {
 		let default_initializer = self.context_initializer();
 		let mut builder = InitialContextBuilder::new();
-		default_initializer.populate(source.clone(), &mut builder);
-		context_initializer.populate(source, &mut builder);
+		default_initializer.populate(s, source.clone(), &mut builder);
+		context_initializer.populate(s, source, &mut builder);
 
 		builder
 	}
@@ -450,11 +457,15 @@ pub fn in_description_frame<T>(
 	f().with_description(frame_desc)
 }
 
-#[derive(Trace)]
-pub struct InitialUnderscore(pub Thunk<Val>);
+pub struct InitialUnderscore(pub Val);
 impl ContextInitializer for InitialUnderscore {
-	fn populate(&self, _for_file: Source, builder: &mut InitialContextBuilder) {
-		builder.bind("_", self.0.clone());
+	fn populate<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		_for_file: Source,
+		builder: &mut InitialContextBuilder<'s>,
+	) {
+		builder.bind("_", Thunk::evaluated(self.0.to_val(s)));
 	}
 
 	fn as_any(&self) -> &dyn Any {
@@ -463,39 +474,59 @@ impl ContextInitializer for InitialUnderscore {
 }
 
 pub struct PreparedSnippet {
-	lir: LExpr,
-	thunks: Vec<Thunk<Val>>,
+	code: Global<Code>,
+	externals: Global<GcVec<HeapThunk>>,
 }
 
 /// Raw methods evaluate passed values but don't perform TLA execution
 impl State {
+	fn prepare_parts<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		name: IStr,
+		code: IStr,
+		context_initializer: &dyn ContextInitializer,
+	) -> Result<(Local<'s, Code>, Vec<Thunk<'s>>)> {
+		let source = Source::new_virtual(name, code.clone());
+		let arena = Bump::new();
+		let parsed = parse_jsonnet(&code, &source, &arena).map_err(|e| ImportSyntaxError {
+			path: source.clone(),
+			error: Box::new(e),
+		})?;
+		let (externals, thunks) = self
+			.create_default_context_with(s, source.clone(), context_initializer)
+			.build();
+		let report = analyze_root(&parsed, source, externals);
+		if report.errored {
+			return Err(StaticAnalysisError(report.diagnostics_list).into());
+		}
+		debug_assert_eq!(report.root_shape.n_locals as usize, thunks.len());
+		debug_assert!(report.root_shape.captures.is_empty());
+		Ok((s.alloc(report.code), thunks))
+	}
 	/// Parses and analyses the given snippet with a custom context
 	/// modifier.
+	pub fn prepare_snippet_with_in(
+		&self,
+		s: &mut Scope<'_>,
+		name: impl Into<IStr>,
+		code: impl Into<IStr>,
+		context_initializer: &dyn ContextInitializer,
+	) -> Result<PreparedSnippet> {
+		let (lir, thunks) = self.prepare_parts(s, name.into(), code.into(), context_initializer)?;
+		let externals = s.alloc_as::<GcVec<HeapThunk>>(thunks);
+		Ok(PreparedSnippet {
+			code: Global::new(s, lir),
+			externals: Global::new(s, externals),
+		})
+	}
 	pub fn prepare_snippet_with(
 		&self,
 		name: impl Into<IStr>,
 		code: impl Into<IStr>,
 		context_initializer: &dyn ContextInitializer,
 	) -> Result<PreparedSnippet> {
-		let code = code.into();
-		let source = Source::new_virtual(name.into(), code.clone());
-		let parsed = parse_jsonnet(&code, source.clone()).map_err(|e| ImportSyntaxError {
-			path: source.clone(),
-			error: Box::new(e),
-		})?;
-		let (externals, thunks) = self
-			.create_default_context_with(source, context_initializer)
-			.build();
-		let report = analyze_root(&parsed, externals);
-		if report.errored {
-			return Err(StaticAnalysisError(report.diagnostics_list).into());
-		}
-		debug_assert_eq!(report.root_shape.n_locals as usize, thunks.len());
-		debug_assert!(report.root_shape.captures.is_empty());
-		Ok(PreparedSnippet {
-			lir: report.lir,
-			thunks,
-		})
+		with_scope(|s| self.prepare_snippet_with_in(s, name, code, context_initializer))
 	}
 	/// Parses and analyses the given snippet
 	pub fn prepare_snippet(
@@ -505,23 +536,36 @@ impl State {
 	) -> Result<PreparedSnippet> {
 		self.prepare_snippet_with(name, code, &())
 	}
-	pub fn evaluate_prepared_snippet(&self, prepared: &PreparedSnippet) -> Result<Val> {
-		let ctx = Context::root(prepared.thunks.clone());
-		evaluate::evaluate(ctx, &prepared.lir)
+	pub fn evaluate_prepared_snippet_in<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		prepared: &PreparedSnippet,
+	) -> Result<LocalVal<'s>> {
+		let thunks = prepared.externals.get(s).root(s);
+		let ctx = Context::root(s, thunks);
+		let code = prepared.code.root(s);
+		evaluate::evaluate(s, ctx, Lir::root(code))
 	}
 	/// Parses and evaluates the given snippet with custom context modifier
-	pub fn evaluate_snippet_with(
+	pub fn evaluate_snippet_with_in<'s>(
 		&self,
+		s: &mut Scope<'s>,
 		name: impl Into<IStr>,
 		code: impl Into<IStr>,
 		context_initializer: &dyn ContextInitializer,
-	) -> Result<Val> {
-		let prepared = self.prepare_snippet_with(name, code, context_initializer)?;
-		self.evaluate_prepared_snippet(&prepared)
+	) -> Result<LocalVal<'s>> {
+		let (lir, thunks) = self.prepare_parts(s, name.into(), code.into(), context_initializer)?;
+		let ctx = Context::root(s, thunks);
+		evaluate::evaluate(s, ctx, Lir::root(lir))
 	}
 	/// Parses and evaluates the given snippet
-	pub fn evaluate_snippet(&self, name: impl Into<IStr>, code: impl Into<IStr>) -> Result<Val> {
-		self.evaluate_snippet_with(name, code, &())
+	pub fn evaluate_snippet_in<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		name: impl Into<IStr>,
+		code: impl Into<IStr>,
+	) -> Result<LocalVal<'s>> {
+		self.evaluate_snippet_with_in(s, name, code, &())
 	}
 }
 
@@ -540,7 +584,7 @@ impl State {
 		&*self.0.import_resolver
 	}
 	pub fn context_initializer(&self) -> &dyn ContextInitializer {
-		&*self.0.context_initializer.0
+		&*self.0.context_initializer
 	}
 }
 
@@ -559,7 +603,7 @@ impl Default for State {
 #[derive(Default)]
 pub struct StateBuilder {
 	import_resolver: Option<Rc<dyn ImportResolver>>,
-	context_initializer: Option<CcContextInitializer>,
+	context_initializer: Option<Rc<dyn ContextInitializer>>,
 }
 impl StateBuilder {
 	pub fn import_resolver(&mut self, import_resolver: impl ImportResolver) -> &mut Self {
@@ -568,20 +612,20 @@ impl StateBuilder {
 	}
 	pub fn context_initializer(
 		&mut self,
-		context_initializer: impl ContextInitializer + Trace,
+		context_initializer: impl ContextInitializer + 'static,
 	) -> &mut Self {
 		let _ = self
 			.context_initializer
-			.insert(CcContextInitializer::new(context_initializer));
+			.insert(Rc::new(context_initializer));
 		self
 	}
 	pub fn build(mut self) -> State {
-		State(Cc::new(EvaluationStateInternals {
+		State(Rc::new(EvaluationStateInternals {
 			file_cache: RefCell::new(FxHashMap::new()),
 			context_initializer: self
 				.context_initializer
 				.take()
-				.unwrap_or_else(|| CcContextInitializer::new(())),
+				.unwrap_or_else(|| Rc::new(())),
 			import_resolver: self
 				.import_resolver
 				.take()

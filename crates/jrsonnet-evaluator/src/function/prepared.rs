@@ -1,41 +1,43 @@
 use std::rc::Rc;
 
-use jrsonnet_gcmodule::{Acyclic, Trace};
-use jrsonnet_ir::{IStr, function::FunctionSignature};
+use jrsonnet_gc::{IStr, Leaf, Scope, Trace};
+use jrsonnet_ir::function::FunctionSignature;
 use rustc_hash::FxHashSet;
 
-use super::{CallLocation, FuncVal};
-use crate::{Result, Thunk, Val, bail, error::ErrorKind::*};
+use super::{CallLocation, HeapFunc, LocalFunc};
+use crate::{LocalVal, Result, Thunk, bail, error::ErrorKind::*};
 
-#[derive(Debug, Trace, Clone)]
-pub struct PreparedFuncVal {
-	fun: FuncVal,
+#[derive(Trace)]
+#[gc(drop = deferred, rooted_derive(Clone, Debug), rooted_names(HeapFunc = LocalFunc))]
+pub struct HeapPreparedFuncVal {
+	fun: HeapFunc,
 	prepared: Rc<PreparedCall>,
 }
 
-impl PreparedFuncVal {
-	pub fn new(fun: FuncVal, unnamed: usize, named: &[IStr]) -> Result<Self> {
+impl<'s> PreparedFuncVal<'s> {
+	pub fn new(fun: LocalFunc<'s>, unnamed: usize, named: &[IStr]) -> Result<Self> {
 		let prepared = prepare_call(fun.params(), unnamed, named)?;
 		Ok(Self {
 			fun,
 			prepared: Rc::new(prepared),
 		})
 	}
-	pub fn func(&self) -> &FuncVal {
-		&self.fun
+	pub const fn func(&self) -> LocalFunc<'s> {
+		self.fun
 	}
 	pub fn call(
 		&self,
+		s: &mut Scope<'s>,
 		loc: CallLocation<'_>,
-		unnamed: &[Thunk<Val>],
-		named: &[Thunk<Val>],
-	) -> Result<Val> {
+		unnamed: &[Thunk<'s>],
+		named: &[Thunk<'s>],
+	) -> Result<LocalVal<'s>> {
 		self.fun
-			.evaluate_prepared(&self.prepared, loc, unnamed, named, false)
+			.evaluate_prepared(s, &self.prepared, loc, unnamed, named, false)
 	}
 }
 
-#[derive(Acyclic, Debug)]
+#[derive(Leaf, Debug)]
 pub struct PreparedCall {
 	// Param, named input.
 	named: Vec<(usize, usize)>,
@@ -49,6 +51,8 @@ impl PreparedCall {
 	pub fn defaults(&self) -> &[usize] {
 		&self.defaults
 	}
+	pub const EMPTY: &'static Self = &Self::empty();
+
 	pub const fn empty() -> Self {
 		Self {
 			named: Vec::new(),
@@ -145,12 +149,12 @@ pub fn prepare_call(
 
 	Ok(ops)
 }
-pub fn parse_prepared_builtin_call(
+pub fn parse_prepared_builtin_call<'s>(
 	prepared: &PreparedCall,
 	params: FunctionSignature,
-	unnamed: &[Thunk<Val>],
-	named: &[Thunk<Val>],
-) -> Vec<Option<Thunk<Val>>> {
+	unnamed: &[Thunk<'s>],
+	named: &[Thunk<'s>],
+) -> Vec<Option<Thunk<'s>>> {
 	let mut passed_args = vec![None; params.len()];
 
 	for (param_idx, unnamed) in unnamed.iter().enumerate() {

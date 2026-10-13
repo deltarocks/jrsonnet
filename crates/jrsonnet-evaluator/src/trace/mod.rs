@@ -6,13 +6,12 @@ use std::{
 	path::{Component, Path, PathBuf},
 };
 
-use jrsonnet_gcmodule::Trace;
-use jrsonnet_ir::{CodeLocation, Span};
+use jrsonnet_ir::{CodeLocation, SourceSpan};
 
 use crate::{Error, ResolvePathOwned, analyze::DiagLevel, error::ErrorKind};
 
 /// The way paths should be displayed
-#[derive(Clone, Trace)]
+#[derive(Clone)]
 pub enum PathResolver {
 	/// Only filename
 	FileName,
@@ -59,7 +58,7 @@ impl PathResolver {
 
 /// Implements pretty-printing of traces
 #[allow(clippy::module_name_repetitions)]
-pub trait TraceFormat: Trace {
+pub trait TraceFormat {
 	fn write_trace(&self, out: &mut dyn fmt::Write, error: &Error) -> Result<(), fmt::Error>;
 	fn format(&self, error: &Error) -> Result<String, fmt::Error> {
 		let mut out = String::new();
@@ -70,7 +69,7 @@ pub trait TraceFormat: Trace {
 	fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-fn span_label(resolver: &PathResolver, span: &Span) -> String {
+fn span_label(resolver: &PathResolver, span: &SourceSpan) -> String {
 	use std::fmt::Write;
 	let mut path = span
 		.0
@@ -93,7 +92,7 @@ fn span_label(resolver: &PathResolver, span: &Span) -> String {
 }
 
 #[cfg(feature = "explaining-traces")]
-fn span_render_range(span: &Span) -> Option<std::ops::RangeInclusive<usize>> {
+fn span_render_range(span: &SourceSpan) -> Option<std::ops::RangeInclusive<usize>> {
 	let len = span.0.code().len();
 	if len == 0 {
 		return None;
@@ -133,7 +132,6 @@ fn print_code_location(
 }
 
 /// vanilla-like jsonnet formatting
-#[derive(Trace)]
 pub struct CompactFormat {
 	pub resolver: PathResolver,
 	pub max_trace: usize,
@@ -244,7 +242,6 @@ impl TraceFormat for CompactFormat {
 	}
 }
 
-#[derive(Trace)]
 pub struct JsFormat {
 	pub max_trace: usize,
 }
@@ -283,7 +280,6 @@ impl TraceFormat for JsFormat {
 }
 
 #[cfg(feature = "explaining-traces")]
-#[derive(Trace)]
 pub struct HiDocFormat {
 	pub resolver: PathResolver,
 	pub max_trace: usize,
@@ -293,7 +289,7 @@ impl TraceFormat for HiDocFormat {
 	#[allow(clippy::too_many_lines)]
 	fn write_trace(&self, out: &mut dyn fmt::Write, error: &Error) -> Result<(), fmt::Error> {
 		struct ResetData {
-			loc: Span,
+			loc: SourceSpan,
 		}
 		use hi_doc::{Formatting, SnippetBuilder, Text, source_to_ansi};
 
@@ -314,8 +310,8 @@ impl TraceFormat for HiDocFormat {
 			}
 		}
 		if let ErrorKind::StaticAnalysisError(diagnostics) = error.error() {
-			let mut builder: Option<(SnippetBuilder, Span)> = None;
-			let flush = |slot: Option<(SnippetBuilder, Span)>,
+			let mut builder: Option<(SnippetBuilder, SourceSpan)> = None;
+			let flush = |slot: Option<(SnippetBuilder, SourceSpan)>,
 			             out: &mut dyn fmt::Write|
 			 -> Result<(), fmt::Error> {
 				if let Some((b, anchor)) = slot {
@@ -355,7 +351,7 @@ impl TraceFormat for HiDocFormat {
 		}
 		let trace = &error.trace();
 		let snippet_builder: RefCell<Option<SnippetBuilder>> = RefCell::new(None);
-		let mut last_location: Option<Span> = None;
+		let mut last_location: Option<SourceSpan> = None;
 		let mut flush_builder = |data: Option<ResetData>| {
 			use std::fmt::Write;
 			let mut out = String::new();

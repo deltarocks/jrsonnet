@@ -1,35 +1,36 @@
-use jrsonnet_evaluator::{IStr, Val, function::builtin};
+use jrsonnet_evaluator::{LocalVal, function::builtin};
+use jrsonnet_gc::IStr;
 
 #[builtin]
-pub fn builtin_type(x: Val) -> IStr {
+pub fn builtin_type(x: LocalVal<'_>) -> IStr {
 	x.value_type().name().into()
 }
 
 #[builtin]
-pub fn builtin_is_string(v: Val) -> bool {
-	matches!(v, Val::Str(_))
+pub fn builtin_is_string(v: LocalVal<'_>) -> bool {
+	matches!(v, LocalVal::Str(_))
 }
 #[builtin]
-pub fn builtin_is_number(v: Val) -> bool {
-	matches!(v, Val::Num(_))
+pub fn builtin_is_number(v: LocalVal<'_>) -> bool {
+	matches!(v, LocalVal::Num(_))
 }
 #[builtin]
-pub fn builtin_is_boolean(v: Val) -> bool {
-	matches!(v, Val::Bool(_))
+pub fn builtin_is_boolean(v: LocalVal<'_>) -> bool {
+	matches!(v, LocalVal::Bool(_))
 }
 #[builtin]
-pub fn builtin_is_object(v: Val) -> bool {
-	matches!(v, Val::Obj(_))
+pub fn builtin_is_object(v: LocalVal<'_>) -> bool {
+	matches!(v, LocalVal::Obj(_))
 }
 #[builtin]
-pub fn builtin_is_array(v: Val) -> bool {
-	matches!(v, Val::Arr(_))
+pub fn builtin_is_array(v: LocalVal<'_>) -> bool {
+	matches!(v, LocalVal::Arr(_))
 }
 #[builtin]
-pub fn builtin_is_function(v: Val) -> bool {
-	matches!(v, Val::Func(_))
+pub fn builtin_is_function(v: LocalVal<'_>) -> bool {
+	matches!(v, LocalVal::Func(_))
 }
 #[builtin]
-pub fn builtin_is_null(v: Val) -> bool {
-	matches!(v, Val::Null)
+pub fn builtin_is_null(v: LocalVal<'_>) -> bool {
+	matches!(v, LocalVal::Null)
 }

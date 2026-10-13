@@ -39,7 +39,7 @@ pub struct Node {
 
 #[derive(Trace)]
 #[gc(rooted_derive(Clone), drop = deferred)]
-pub enum Val {
+pub enum StackVal {
 	Null,
 	Num(f64),
 	Str(Rc<str>),
@@ -50,13 +50,13 @@ pub enum Val {
 #[derive(Trace)]
 #[gc(drop = deferred)]
 pub struct Arr {
-	pub items: GcVec<Val>,
+	pub items: GcVec<StackVal>,
 }
 
 #[derive(Trace)]
 #[gc(drop = deferred)]
 pub struct Obj {
-	pub fields: GcVec<(String, Val)>,
+	pub fields: GcVec<(String, StackVal)>,
 }
 
 #[derive(Trace)]
@@ -71,7 +71,7 @@ pub struct Env {
 pub struct Thunk {
 	pub env: Member<Env>,
 	pub code: u32,
-	pub value: GcOnceCell<Val>,
+	pub value: GcOnceCell<StackVal>,
 }
 
 #[derive(Trace)]
@@ -183,33 +183,33 @@ pub fn assert_empty(heap: &Heap) {
 pub fn alloc_and_read(heap: &mut Heap) {
 	heap.scope(|s| {
 		let arr = s.alloc(ArrRooted {
-			items: vec![ValRooted::Num(1.0), ValRooted::Str("x".into())],
+			items: vec![StackValRooted::Num(1.0), StackValRooted::Str("x".into())],
 		});
 		let obj = s.alloc(ObjRooted {
 			fields: vec![
-				("a".to_owned(), ValRooted::Arr(arr)),
-				("b".to_owned(), ValRooted::Null),
+				("a".to_owned(), StackValRooted::Arr(arr)),
+				("b".to_owned(), StackValRooted::Null),
 			],
 		});
 		for i in 0..1000 {
 			s.alloc(ArrRooted {
-				items: vec![ValRooted::Num(f64::from(i))],
+				items: vec![StackValRooted::Num(f64::from(i))],
 			});
 		}
 		let fields = obj.fields.borrow();
 		assert_eq!(fields.len(), 2);
-		let Val::Arr(a) = &fields[0].1 else {
+		let StackVal::Arr(a) = &fields[0].1 else {
 			panic!("expected array");
 		};
 		for i in 0..100 {
 			s.alloc(ArrRooted {
-				items: vec![ValRooted::Num(f64::from(i))],
+				items: vec![StackValRooted::Num(f64::from(i))],
 			});
 		}
 		let items = a.get(s).items.borrow();
-		assert!(matches!(items[0], Val::Num(n) if n == 1.0));
-		assert!(matches!(&items[1], Val::Str(s) if &**s == "x"));
-		assert!(matches!(fields[1].1, Val::Null));
+		assert!(matches!(items[0], StackVal::Num(n) if n == 1.0));
+		assert!(matches!(&items[1], StackVal::Str(s) if &**s == "x"));
+		assert!(matches!(fields[1].1, StackVal::Null));
 	});
 	heap.collect();
 	assert_empty(heap);
@@ -305,22 +305,22 @@ pub fn vec_growth(heap: &mut Heap) {
 		for i in 0..2000 {
 			scope!(let c, s);
 			let inner = c.alloc(ArrRooted {
-				items: vec![ValRooted::Num(f64::from(i))],
+				items: vec![StackValRooted::Num(f64::from(i))],
 			});
-			arr.items.push(ValRooted::Arr(inner));
+			arr.items.push(StackValRooted::Arr(inner));
 		}
 		assert_eq!(arr.items.len(), 2000);
 		for (i, v) in arr.items.borrow().iter().enumerate() {
-			let Val::Arr(inner) = v else {
+			let StackVal::Arr(inner) = v else {
 				panic!("expected array")
 			};
 			let items = inner.get(s).items.borrow();
-			assert!(matches!(items[0], Val::Num(n) if n == i as f64));
+			assert!(matches!(items[0], StackVal::Num(n) if n == i as f64));
 		}
 		let popped = arr.items.pop(s).expect("nonempty");
-		assert!(matches!(popped, ValRooted::Arr(_)));
-		arr.items.set(0, ValRooted::Null);
-		assert!(matches!(arr.items.get(0, s), Some(ValRooted::Null)));
+		assert!(matches!(popped, StackValRooted::Arr(_)));
+		arr.items.set(0, StackValRooted::Null);
+		assert!(matches!(arr.items.get(0, s), Some(StackValRooted::Null)));
 	});
 	heap.collect();
 	assert_empty(heap);
@@ -350,26 +350,26 @@ pub fn escape_levels(heap: &mut Heap) {
 		let val = {
 			scope!(let c, s, escapable);
 			let arr = c.alloc(ArrRooted {
-				items: vec![ValRooted::Num(5.0)],
+				items: vec![StackValRooted::Num(5.0)],
 			});
 			for _ in 0..50 {
 				c.alloc(ArrRooted { items: vec![] });
 			}
-			c.escape::<Val>(ValRooted::Arr(arr))
+			c.escape::<StackVal>(StackValRooted::Arr(arr))
 		};
 		assert_eq!(s.roots_len(), base + 2);
 		let pair = {
 			scope!(let c, s, escapable);
-			c.escape::<(Member<Node>, Option<Val>)>((v, Some(ValRooted::Num(1.0))))
+			c.escape::<(Member<Node>, Option<StackVal>)>((v, Some(StackValRooted::Num(1.0))))
 		};
 		s.collect();
 		assert_eq!(counter.get(), 100);
 		assert_eq!(v.id, 3);
 		assert_eq!(pair.0.id, 3);
-		let ValRooted::Arr(arr) = val else {
+		let StackValRooted::Arr(arr) = val else {
 			panic!("expected array")
 		};
-		assert!(matches!(arr.items.borrow()[0], Val::Num(n) if n == 5.0));
+		assert!(matches!(arr.items.borrow()[0], StackVal::Num(n) if n == 5.0));
 	});
 	heap.collect();
 	assert_eq!(counter.get(), 101);
@@ -389,11 +389,13 @@ pub fn once_cell(heap: &mut Heap) {
 		});
 		assert!(t.value.get().is_none());
 		let arr = s.alloc(ArrRooted { items: vec![] });
-		assert!(t.value.set(ValRooted::Arr(arr)).is_ok());
-		assert!(t.value.set(ValRooted::Null).is_err());
+		assert!(t.value.set(StackValRooted::Arr(arr)).is_ok());
+		assert!(t.value.set(StackValRooted::Null).is_err());
 		s.collect();
-		assert!(matches!(t.value.get(), Some(Val::Arr(_))));
-		assert!(matches!(t.value.get_rooted(s), Some(ValRooted::Arr(a)) if Local::ptr_eq(a, arr)));
+		assert!(matches!(t.value.get(), Some(StackVal::Arr(_))));
+		assert!(
+			matches!(t.value.get_rooted(s), Some(StackValRooted::Arr(a)) if Local::ptr_eq(a, arr))
+		);
 	});
 	heap.collect();
 	assert_empty(heap);
@@ -436,9 +438,9 @@ pub fn self_cycle_object(heap: &mut Heap) {
 				value: None,
 			});
 			env.slots.push(Some(t));
-			let _ = t.value.set(ValRooted::Obj(obj));
+			let _ = t.value.set(StackValRooted::Obj(obj));
 			obj.fields
-				.push((format!("f{i}"), ValRooted::Num(f64::from(i))));
+				.push((format!("f{i}"), StackValRooted::Num(f64::from(i))));
 		}
 		s.collect();
 		assert_eq!(env.slots.len(), 100);
@@ -673,12 +675,12 @@ pub fn heap_copy(heap: &mut Heap) {
 			let fields = (0..32u32)
 				.map(|i| {
 					let item = if i % 2 == 0 {
-						ValRooted::Num(f64::from(i))
+						StackValRooted::Num(f64::from(i))
 					} else {
-						ValRooted::Str(i.to_string().into())
+						StackValRooted::Str(i.to_string().into())
 					};
 					let arr = c.alloc(ArrRooted { items: vec![item] });
-					(i.to_string(), ValRooted::Arr(arr))
+					(i.to_string(), StackValRooted::Arr(arr))
 				})
 				.collect();
 			let src = c.alloc(ObjRooted { fields });
@@ -691,7 +693,7 @@ pub fn heap_copy(heap: &mut Heap) {
 		};
 		for i in 0..200 {
 			s.alloc(ArrRooted {
-				items: vec![ValRooted::Num(f64::from(i))],
+				items: vec![StackValRooted::Num(f64::from(i))],
 			});
 		}
 		s.collect();
@@ -699,14 +701,14 @@ pub fn heap_copy(heap: &mut Heap) {
 		assert_eq!(fields.len(), 32);
 		for (i, (k, v)) in (0u32..).zip(fields.iter()) {
 			assert_eq!(*k, i.to_string());
-			let Val::Arr(arr) = v else {
+			let StackVal::Arr(arr) = v else {
 				panic!("expected array")
 			};
 			let items = arr.get(s).items.borrow();
 			if i % 2 == 0 {
-				assert!(matches!(items[0], Val::Num(n) if n == f64::from(i)));
+				assert!(matches!(items[0], StackVal::Num(n) if n == f64::from(i)));
 			} else {
-				assert!(matches!(&items[0], Val::Str(s) if **s == *i.to_string()));
+				assert!(matches!(&items[0], StackVal::Str(s) if **s == *i.to_string()));
 			}
 		}
 	});
@@ -727,7 +729,7 @@ pub struct Holder {
 
 fn arr_num(arr: &Arr) -> f64 {
 	match arr.items.borrow()[0] {
-		Val::Num(n) => n,
+		StackVal::Num(n) => n,
 		_ => panic!("expected number"),
 	}
 }
@@ -747,7 +749,7 @@ pub fn old_to_young(heap: &mut Heap) {
 			{
 				scope!(let c, s);
 				let young = c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(i))],
+					items: vec![StackValRooted::Num(f64::from(i))],
 				});
 				holder.list.push(young);
 				holder.slots.set(399 - i as usize, Some(young));
@@ -763,7 +765,7 @@ pub fn old_to_young(heap: &mut Heap) {
 			scope!(let c, s);
 			for j in 0..8 {
 				c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(j))],
+					items: vec![StackValRooted::Num(f64::from(j))],
 				});
 			}
 		}
@@ -807,11 +809,11 @@ pub fn old_to_young_batch(heap: &mut Heap) {
 			scope!(let c, s);
 			for i in 0..64u32 {
 				let young = c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(i))],
+					items: vec![StackValRooted::Num(f64::from(i))],
 				});
 				holder.slots.set(63 - i as usize, Some(young));
 				let mapped = c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(i + 1000))],
+					items: vec![StackValRooted::Num(f64::from(i + 1000))],
 				});
 				holder.map.insert(i, mapped);
 			}
@@ -821,7 +823,7 @@ pub fn old_to_young_batch(heap: &mut Heap) {
 			scope!(let c, s);
 			for j in 0..64 {
 				c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(j))],
+					items: vec![StackValRooted::Num(f64::from(j))],
 				});
 			}
 		}
@@ -846,12 +848,12 @@ pub struct SlotsHead {
 pub fn inline_slots(heap: &mut Heap) {
 	heap.scope(|s| {
 		let head_arr = s.alloc(ArrRooted {
-			items: vec![ValRooted::Num(-1.0)],
+			items: vec![StackValRooted::Num(-1.0)],
 		});
 		let initial = (0..8u32)
 			.map(|i| {
 				s.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(i))],
+					items: vec![StackValRooted::Num(f64::from(i))],
 				})
 			})
 			.collect::<Vec<_>>();
@@ -875,7 +877,7 @@ pub fn inline_slots(heap: &mut Heap) {
 			{
 				scope!(let c, s);
 				let young = c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(i))],
+					items: vec![StackValRooted::Num(f64::from(i))],
 				});
 				slots.set(i as usize, young).expect("unset");
 				assert!(slots.set(i as usize, young).is_err());
@@ -883,7 +885,7 @@ pub fn inline_slots(heap: &mut Heap) {
 			scope!(let c, s);
 			for j in 0..8 {
 				c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(j))],
+					items: vec![StackValRooted::Num(f64::from(j))],
 				});
 			}
 		}
@@ -937,7 +939,7 @@ pub fn strings(heap: &mut Heap) {
 			scope!(let c, s);
 			for j in 0..8 {
 				c.alloc(ArrRooted {
-					items: vec![ValRooted::Num(f64::from(j))],
+					items: vec![StackValRooted::Num(f64::from(j))],
 				});
 			}
 		}

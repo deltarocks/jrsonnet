@@ -6,8 +6,7 @@ mod expr;
 use std::{cmp::Ordering, fmt, ops::Deref};
 
 pub use expr::*;
-use jrsonnet_gcmodule::Acyclic;
-pub use jrsonnet_interner::IStr;
+use jrsonnet_gc::Leaf;
 pub mod function;
 mod location;
 mod source;
@@ -21,7 +20,7 @@ pub use source::{
 
 /// Represents jsonnet number
 /// Jsonnet numbers are finite f64, with NaNs disallowed
-#[derive(Acyclic, Clone, Copy)]
+#[derive(Leaf, Clone, Copy)]
 pub struct NumValue(f64);
 impl NumValue {
 	/// Maximum safe integer value (`2**53 - 1`), see [`NumValue::truncate_for_bitwise`]
@@ -112,7 +111,7 @@ impl_num!(i8, u8, i16, u16, i32, u32);
 
 /// Jsonnet numbers are finite f64, with NaNs disallowed,
 /// this enum represents errors that might occur in conversion from/to the [`NumValue`]
-#[derive(Clone, Copy, Debug, thiserror::Error, Acyclic)]
+#[derive(Clone, Copy, Debug, thiserror::Error, Leaf)]
 pub enum ConvertNumValueError {
 	/// The value is too large
 	#[error("numeric value overflow")]

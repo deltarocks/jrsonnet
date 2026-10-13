@@ -1,25 +1,28 @@
-use std::{fmt, ops::ControlFlow, rc::Rc};
+use std::{fmt, ops::ControlFlow};
 
-use jrsonnet_gcmodule::{Acyclic, Trace, TraceBox};
-use jrsonnet_interner::IStr;
-use jrsonnet_ir::Span;
+use jrsonnet_gc::{IStr, Leaf, Local, OptMember, Scope, Trace};
+use jrsonnet_ir::SourceSpan;
 
 use super::{
-	CcObjectAssertion, EnumFields, EnumFieldsHandler, FieldVisibility, GetFor,
-	HasFieldIncludeHidden, ObjFieldFlags, ObjectCore, SupThis, Visibility,
+	BoundField, EnumFields, EnumFieldsHandler, FieldVisibility, GetFor, HasFieldIncludeHidden,
+	HeapMaybeUnbound, MaybeUnbound, ObjFieldFlags, ObjectAssertion, ObjectCore, SupThis,
+	Visibility,
 	ordering::{FieldIndex, SuperDepth},
 };
-use crate::{MaybeUnbound, Result};
+use crate::{
+	Result,
+	lir::{HeapLir, Lir},
+};
 
-#[derive(Acyclic, Debug)]
+#[derive(Leaf, Debug)]
 pub struct ShapeField {
 	pub name: IStr,
 	pub flags: ObjFieldFlags,
-	pub location: Option<Span>,
+	pub location: Option<SourceSpan>,
 	pub index: FieldIndex,
 }
 
-#[derive(Acyclic, Debug)]
+#[derive(Leaf, Debug)]
 pub struct ObjShape {
 	fields: Vec<ShapeField>,
 }
@@ -54,10 +57,11 @@ impl ObjShape {
 }
 
 #[derive(Trace)]
+#[gc(drop = deferred, no_root)]
 pub struct StaticShapeOopObject {
-	shape: Rc<ObjShape>,
-	bindings: TraceBox<[MaybeUnbound]>,
-	assertion: Option<CcObjectAssertion>,
+	shape: HeapLir<ObjShape>,
+	bindings: Box<[HeapMaybeUnbound]>,
+	assertion: OptMember<dyn ObjectAssertion>,
 }
 
 impl fmt::Debug for StaticShapeOopObject {
@@ -70,37 +74,38 @@ impl fmt::Debug for StaticShapeOopObject {
 }
 
 impl StaticShapeOopObject {
-	pub fn new(
-		shape: Rc<ObjShape>,
-		bindings: Vec<MaybeUnbound>,
-		assertion: Option<CcObjectAssertion>,
-	) -> Self {
+	pub fn rooted<'s>(
+		shape: Lir<'s, ObjShape>,
+		bindings: Vec<MaybeUnbound<'s>>,
+		assertion: Option<Local<'s, dyn ObjectAssertion>>,
+	) -> StaticShapeOopObjectRooted<'s> {
 		debug_assert_eq!(
 			shape.fields.len(),
 			bindings.len(),
 			"shape arity must match bindings"
 		);
-		Self {
+		StaticShapeOopObjectRooted {
 			shape,
-			bindings: TraceBox(bindings.into_boxed_slice()),
+			bindings: bindings.into_boxed_slice(),
 			assertion,
 		}
 	}
 
 	#[inline]
 	#[must_use]
-	pub const fn shape(&self) -> &Rc<ObjShape> {
-		&self.shape
+	pub fn shape(&self) -> &ObjShape {
+		self.shape.get().get()
 	}
 }
 
 impl ObjectCore for StaticShapeOopObject {
 	fn enum_fields_core(
 		&self,
+		_s: &Scope<'_>,
 		super_depth: &mut SuperDepth,
 		handler: &mut EnumFieldsHandler<'_>,
 	) -> bool {
-		for field in &self.shape.fields {
+		for field in &self.shape().fields {
 			if matches!(
 				handler(
 					*super_depth,
@@ -116,23 +121,29 @@ impl ObjectCore for StaticShapeOopObject {
 		true
 	}
 
-	fn has_field_include_hidden_core(&self, name: IStr) -> HasFieldIncludeHidden {
-		if self.shape.find_index(&name).is_some() {
+	fn has_field_include_hidden_core(&self, _s: &Scope<'_>, name: IStr) -> HasFieldIncludeHidden {
+		if self.shape().find_index(&name).is_some() {
 			HasFieldIncludeHidden::Exists
 		} else {
 			HasFieldIncludeHidden::NotFound
 		}
 	}
 
-	fn get_for_core(&self, key: IStr, sup_this: SupThis, omit_only: bool) -> Result<GetFor> {
+	fn get_for_core<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		key: IStr,
+		sup_this: SupThis<'s>,
+		omit_only: bool,
+	) -> Result<GetFor<'s>> {
 		if omit_only {
 			return Ok(GetFor::NotFound);
 		}
-		let Some(i) = self.shape.find_index(&key) else {
+		let Some(i) = self.shape().find_index(&key) else {
 			return Ok(GetFor::NotFound);
 		};
-		let field = &self.shape.fields[i];
-		let v = self.bindings[i].evaluate(sup_this)?;
+		let field = &self.shape().fields[i];
+		let v = self.bindings[i].evaluate(s, sup_this)?;
 		Ok(if field.flags.add() {
 			GetFor::SuperPlus(v)
 		} else {
@@ -140,23 +151,31 @@ impl ObjectCore for StaticShapeOopObject {
 		})
 	}
 
-	fn field_visibility_core(&self, field: IStr) -> FieldVisibility {
-		self.shape
+	fn field_visibility_core(&self, _s: &Scope<'_>, field: IStr) -> FieldVisibility {
+		self.shape()
 			.find_index(&field)
 			.map_or(FieldVisibility::NotFound, |i| {
-				FieldVisibility::Found(self.shape.fields[i].flags.visibility())
+				FieldVisibility::Found(self.shape().fields[i].flags.visibility())
 			})
 	}
 
-	fn run_assertions_core(&self, sup_this: SupThis) -> Result<()> {
-		if let Some(assertion) = &self.assertion {
-			assertion.0.run(sup_this)?;
+	fn run_assertions_core<'s>(&self, s: &mut Scope<'s>, sup_this: SupThis<'s>) -> Result<()> {
+		if let Some(assertion) = self.assertion.root(s) {
+			assertion.run(s, sup_this)?;
 		}
 		Ok(())
 	}
 
 	fn has_assertion(&self) -> bool {
 		self.assertion.is_some()
+	}
+
+	fn bound_field<'a>(&'a self, _s: &'a Scope<'_>, key: &IStr) -> BoundField<'a> {
+		self.shape()
+			.find_index(key)
+			.map_or(BoundField::Missing, |i| {
+				BoundField::of(&self.bindings[i], self.shape().fields[i].flags)
+			})
 	}
 }
 
@@ -187,7 +206,7 @@ impl ObjShapeBuilder {
 		name: impl Into<IStr>,
 		visibility: Visibility,
 		add: bool,
-		location: Option<Span>,
+		location: Option<SourceSpan>,
 	) -> &mut Self {
 		let index = self.next_index;
 		self.next_index = self.next_index.next();

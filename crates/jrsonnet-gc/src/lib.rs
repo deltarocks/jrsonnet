@@ -24,11 +24,10 @@ mod slots;
 mod thread;
 mod trace;
 
-#[doc(hidden)]
-pub use gcbox::__private;
-
 pub use backend::BACKEND;
 pub use cells::{AlreadySet, GcCell, GcOnceCell, GcRef, GcVec};
+#[doc(hidden)]
+pub use gcbox::__private;
 pub use gcbox::{DynCoerce, DynPointee, DynVTable, GcPointee, RawGc};
 pub use global::Global;
 pub use hashbrown::Equivalent;

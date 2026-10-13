@@ -1,14 +1,22 @@
 use std::{borrow::Cow, fmt::Write, hint::black_box, ptr};
 
+use jrsonnet_gc::{Scope, scope};
+
 use crate::{
-	Error, Result, ResultExt, Val, bail, evaluate::ensure_sufficient_stack, in_description_frame,
+	Error, LocalVal, Result, ResultExt, bail, evaluate::ensure_sufficient_stack,
+	in_description_frame,
 };
 
 pub trait ManifestFormat {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()>;
-	fn manifest(&self, val: &Val) -> Result<String> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()>;
+	fn manifest<'s>(&self, s: &mut Scope<'s>, val: &LocalVal<'s>) -> Result<String> {
 		let mut out = String::new();
-		self.manifest_buf(val, &mut out)?;
+		self.manifest_buf(s, val, &mut out)?;
 		Ok(out)
 	}
 }
@@ -16,60 +24,80 @@ impl<T> ManifestFormat for Box<T>
 where
 	T: ManifestFormat + ?Sized,
 {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
 		let inner = &**self;
-		inner.manifest_buf(val, buf)
+		inner.manifest_buf(s, val, buf)
 	}
 }
 impl<T> ManifestFormat for &'_ T
 where
 	T: ManifestFormat + ?Sized,
 {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
 		let inner = &**self;
-		inner.manifest_buf(val, buf)
+		inner.manifest_buf(s, val, buf)
 	}
 }
 
 pub struct BlackBoxFormat;
 impl ManifestFormat for BlackBoxFormat {
 	#[allow(clippy::only_used_in_recursion)]
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
 		match val {
-			Val::Bool(v) => {
+			LocalVal::Bool(v) => {
 				black_box(v);
 			}
-			val @ Val::Null => {
+			val @ LocalVal::Null => {
 				black_box(val);
 			}
-			Val::Str(str_value) => {
+			LocalVal::Str(str_value) => {
 				black_box(format!("{str_value}"));
 			}
-			Val::Num(num_value) => {
+			LocalVal::Num(num_value) => {
 				black_box(num_value);
 			}
-			Val::Arr(arr_value) => {
-				for ele in arr_value.iter() {
-					let ele = ele?;
-					self.manifest_buf(&ele, buf)?;
+			LocalVal::Arr(arr_value) => {
+				for i in 0..arr_value.len32() {
+					scope!(let c, s);
+					let ele = arr_value.get32(c, i)?.expect("in bounds");
+					self.manifest_buf(c, &ele, buf)?;
 				}
 			}
-			Val::Obj(obj_value) => {
-				for (name, value) in obj_value.iter(
+			LocalVal::Obj(obj_value) => {
+				for name in obj_value.fields(
+					s,
 					#[cfg(feature = "exp-preserve-order")]
 					true,
 				) {
+					scope!(let c, s);
+					let value = obj_value
+						.get(c, name.clone())?
+						.expect("iterating over keys, field exists");
 					black_box(name);
-					let value = value?;
-					self.manifest_buf(&value, buf)?;
+					self.manifest_buf(c, &value, buf)?;
 				}
 			}
-			Val::Func(func_val) => {
+			LocalVal::Func(func_val) => {
 				black_box(func_val);
 				bail!("tried to manifest function")
 			}
 			#[cfg(feature = "exp-bigint")]
-			Val::BigInt(n) => {
+			LocalVal::BigInt(n) => {
 				black_box(n);
 			}
 		}
@@ -197,15 +225,20 @@ impl Default for JsonFormat<'static> {
 	}
 }
 
-pub fn manifest_json_ex(val: &Val, options: &JsonFormat<'_>) -> Result<String> {
+pub fn manifest_json_ex<'s>(
+	s: &mut Scope<'s>,
+	val: &LocalVal<'s>,
+	options: &JsonFormat<'_>,
+) -> Result<String> {
 	let mut out = String::new();
-	manifest_json_ex_buf(val, &mut out, &mut String::new(), options)?;
+	manifest_json_ex_buf(s, val, &mut out, &mut String::new(), options)?;
 	Ok(out)
 }
 
 #[allow(clippy::too_many_lines)]
-fn manifest_json_ex_buf(
-	val: &Val,
+fn manifest_json_ex_buf<'s>(
+	s: &mut Scope<'s>,
+	val: &LocalVal<'s>,
 	buf: &mut String,
 	cur_padding: &mut String,
 	options: &JsonFormat<'_>,
@@ -214,15 +247,15 @@ fn manifest_json_ex_buf(
 
 	let mtype = options.mtype;
 	match val {
-		Val::Bool(v) => {
+		LocalVal::Bool(v) => {
 			if *v {
 				buf.push_str("true");
 			} else {
 				buf.push_str("false");
 			}
 		}
-		Val::Null => buf.push_str("null"),
-		Val::Str(s) => {
+		LocalVal::Null => buf.push_str("null"),
+		LocalVal::Str(s) => {
 			buf.reserve(2 + s.len());
 			buf.push('"');
 			s.chunks(&mut |c| {
@@ -230,25 +263,29 @@ fn manifest_json_ex_buf(
 			});
 			buf.push('"');
 		}
-		Val::Num(n) => write!(buf, "{n}").unwrap(),
+		LocalVal::Num(n) => write!(buf, "{n}").unwrap(),
 		#[cfg(feature = "exp-bigint")]
-		Val::BigInt(n) => {
+		LocalVal::BigInt(n) => {
 			if options.preserve_bigints {
-				write!(buf, "{n}").unwrap();
+				write!(buf, "{}", n.0).unwrap();
 			} else {
-				write!(buf, "{:?}", n.to_string()).unwrap();
+				write!(buf, "{:?}", n.0.to_string()).unwrap();
 			}
 		}
-		Val::Arr(items) => ensure_sufficient_stack(|| {
+		LocalVal::Arr(items) => ensure_sufficient_stack(|| {
 			buf.push('[');
 
 			let old_len = cur_padding.len();
 			cur_padding.push_str(&options.padding);
 
 			let mut had_items = false;
-			for (i, item) in items.iter().enumerate() {
+			for i in 0..items.len32() {
 				had_items = true;
-				let item = item.with_description(|| format!("elem <{i}> evaluation"))?;
+				scope!(let c, s);
+				let item = items
+					.get32(c, i)
+					.with_description(|| format!("elem <{i}> evaluation"))?
+					.expect("in bounds");
 
 				if i != 0 {
 					buf.push(',');
@@ -264,7 +301,7 @@ fn manifest_json_ex_buf(
 
 				in_description_frame(
 					|| format!("elem <{i}> manifestification"),
-					|| manifest_json_ex_buf(&item, buf, cur_padding, options),
+					|| manifest_json_ex_buf(c, &item, buf, cur_padding, options),
 				)?;
 			}
 
@@ -293,23 +330,29 @@ fn manifest_json_ex_buf(
 			buf.push(']');
 			Ok::<_, Error>(())
 		})?,
-		Val::Obj(obj) => ensure_sufficient_stack(|| {
-			obj.run_assertions()?;
+		LocalVal::Obj(obj) => ensure_sufficient_stack(|| {
+			obj.run_assertions(s)?;
 			buf.push('{');
 
 			let old_len = cur_padding.len();
 			cur_padding.push_str(&options.padding);
 
 			let mut had_fields = false;
-			for (i, (key, value)) in obj
-				.iter(
+			for (i, key) in obj
+				.fields(
+					s,
 					#[cfg(feature = "exp-preserve-order")]
 					options.preserve_order,
 				)
+				.into_iter()
 				.enumerate()
 			{
 				had_fields = true;
-				let value = value.with_description(|| format!("field <{key}> evaluation"))?;
+				scope!(let c, s);
+				let value = obj
+					.get(c, key.clone())
+					.with_description(|| format!("field <{key}> evaluation"))?
+					.expect("iterating over keys, field exists");
 
 				if i != 0 {
 					buf.push(',');
@@ -327,7 +370,7 @@ fn manifest_json_ex_buf(
 				buf.push_str(options.key_val_sep);
 				in_description_frame(
 					|| format!("field <{key}> manifestification"),
-					|| manifest_json_ex_buf(&value, buf, cur_padding, options),
+					|| manifest_json_ex_buf(c, &value, buf, cur_padding, options),
 				)?;
 			}
 
@@ -356,14 +399,19 @@ fn manifest_json_ex_buf(
 			buf.push('}');
 			Ok::<_, Error>(())
 		})?,
-		Val::Func(_) => bail!("tried to manifest function"),
+		LocalVal::Func(_) => bail!("tried to manifest function"),
 	}
 	Ok(())
 }
 
 impl ManifestFormat for JsonFormat<'_> {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
-		manifest_json_ex_buf(val, buf, &mut String::new(), self)
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
+		manifest_json_ex_buf(s, val, buf, &mut String::new(), self)
 	}
 }
 
@@ -371,7 +419,12 @@ impl ManifestFormat for JsonFormat<'_> {
 /// without quoting.
 pub struct ToStringFormat;
 impl ManifestFormat for ToStringFormat {
-	fn manifest_buf(&self, val: &Val, out: &mut String) -> Result<()> {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		out: &mut String,
+	) -> Result<()> {
 		const JSON_TO_STRING: JsonFormat = JsonFormat::std_to_string_helper();
 		if let Some(str) = val.as_str() {
 			str.into_flat_in(out);
@@ -382,13 +435,18 @@ impl ManifestFormat for ToStringFormat {
 			out.push_str(&int.to_str_radix(10));
 			return Ok(());
 		}
-		JSON_TO_STRING.manifest_buf(val, out)
+		JSON_TO_STRING.manifest_buf(s, val, out)
 	}
 }
 pub struct StringFormat;
 impl ManifestFormat for StringFormat {
-	fn manifest_buf(&self, val: &Val, out: &mut String) -> Result<()> {
-		let Val::Str(s) = val else {
+	fn manifest_buf<'s>(
+		&self,
+		_s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		out: &mut String,
+	) -> Result<()> {
+		let LocalVal::Str(s) = val else {
 			bail!(
 				"output should be string for string manifest format, got {}",
 				val.value_type()
@@ -422,22 +480,31 @@ impl<I> YamlStreamFormat<I> {
 	}
 }
 impl<I: ManifestFormat> ManifestFormat for YamlStreamFormat<I> {
-	fn manifest_buf(&self, val: &Val, out: &mut String) -> Result<()> {
-		let Val::Arr(arr) = val else {
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		out: &mut String,
+	) -> Result<()> {
+		let LocalVal::Arr(arr) = val else {
 			bail!(
 				"output should be array for yaml stream format, got {}",
 				val.value_type()
 			)
 		};
-		for (i, v) in arr.iter().enumerate() {
+		for i in 0..arr.len32() {
 			if i != 0 {
 				out.push('\n');
 			}
-			let v = v.with_description(|| format!("elem <{i}> evaluation"))?;
+			scope!(let c, s);
+			let v = arr
+				.get32(c, i)
+				.with_description(|| format!("elem <{i}> evaluation"))?
+				.expect("in bounds");
 			out.push_str("---\n");
 			in_description_frame(
 				|| format!("elem <{i}> manifestification"),
-				|| self.inner.manifest_buf(&v, out),
+				|| self.inner.manifest_buf(c, &v, out),
 			)?;
 		}
 		if self.c_document_end {

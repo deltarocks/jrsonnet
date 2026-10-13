@@ -5,7 +5,7 @@ use std::{
 };
 
 use jrsonnet_evaluator::{
-	FileImportResolver, IStr, ObjValueBuilder, Result, State, Val, apply_tla,
+	FileImportResolver, LocalVal, Obj, Result, State, Val, apply_tla,
 	function::builtin,
 	gc::WithCapacityExt as _,
 	manifest::JsonFormat,
@@ -14,17 +14,21 @@ use jrsonnet_evaluator::{
 	tla::TlaArg,
 	trace::{CompactFormat, PathResolver, TraceFormat},
 };
+use jrsonnet_gc::{IStr, Scope};
 use jrsonnet_stdlib::ContextInitializer;
 mod common;
 use common::ContextInitializer as TestContextInitializer;
 use rstest::rstest;
 
 #[builtin]
-fn json_to_string(x: Val) -> Result<String> {
-	x.manifest(JsonFormat::minify(
-		#[cfg(feature = "exp-preserve-order")]
-		false,
-	))
+fn json_to_string<'s>(s: &mut Scope<'s>, x: LocalVal<'s>) -> Result<String> {
+	x.manifest(
+		s,
+		JsonFormat::minify(
+			#[cfg(feature = "exp-preserve-order")]
+			false,
+		),
+	)
 }
 
 fn run(file: &Path, root: &Path) -> String {
@@ -91,8 +95,8 @@ fn run(file: &Path, root: &Path) -> String {
 		args.insert(IStr::from("var1"), TlaArg::String("test".into()));
 		args.insert(
 			IStr::from("var2"),
-			TlaArg::Val({
-				let mut o = ObjValueBuilder::new();
+			TlaArg::LocalVal({
+				let mut o = Obj::builder();
 
 				o.field("x").value(Val::num(1));
 				o.field("y").value(Val::num(2));

@@ -1,9 +1,9 @@
 use jrsonnet_evaluator::{
-	ContextInitializer as ContextInitializerT, InitialContextBuilder, ObjValueBuilder, Result,
-	Source, Thunk, Val, bail,
-	function::{FuncVal, builtin},
+	ContextInitializer as ContextInitializerT, InitialContextBuilder, LocalObjBuilder, LocalVal,
+	Result, Source, Thunk, bail,
+	function::{LocalFunc, builtin},
 };
-use jrsonnet_gcmodule::Trace;
+use jrsonnet_gc::Scope;
 
 #[macro_export]
 macro_rules! ensure_eq {
@@ -28,7 +28,7 @@ macro_rules! ensure {
 #[macro_export]
 macro_rules! ensure_val_eq {
 	($a:expr, $b:expr) => {{
-		if !::jrsonnet_evaluator::val::equals(&$a.clone(), &$b.clone())? {
+		if !::jrsonnet_evaluator::Val::equals(&$a, &$b)? {
 			use jrsonnet_evaluator::manifest::JsonFormat;
 			::jrsonnet_evaluator::bail!(
 				"assertion failed: a != b\na={:#?}\nb={:#?}",
@@ -41,8 +41,8 @@ macro_rules! ensure_val_eq {
 
 #[builtin]
 #[allow(dead_code)]
-fn assert_throw(lazy: Thunk<Val>, message: String) -> Result<bool> {
-	match lazy.evaluate() {
+fn assert_throw<'s>(s: &mut Scope<'s>, lazy: Thunk<'s>, message: String) -> Result<bool> {
+	match lazy.evaluate(s) {
 		Ok(_) => {
 			bail!("expected argument to throw on evaluation, but it returned instead")
 		}
@@ -56,19 +56,23 @@ fn assert_throw(lazy: Thunk<Val>, message: String) -> Result<bool> {
 
 #[builtin]
 #[allow(dead_code)]
-fn param_names(fun: FuncVal) -> Vec<String> {
+fn param_names(fun: LocalFunc<'_>) -> Vec<String> {
 	fun.params()
 		.iter()
 		.map(|v| v.name().as_str().unwrap_or("<unnamed>").to_owned())
 		.collect()
 }
 
-#[derive(Trace)]
 #[allow(dead_code)]
 pub struct ContextInitializer;
 impl ContextInitializerT for ContextInitializer {
-	fn populate(&self, _for_file: Source, builder: &mut InitialContextBuilder) {
-		let mut bobj = ObjValueBuilder::new();
+	fn populate<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		_for_file: Source,
+		builder: &mut InitialContextBuilder<'s>,
+	) {
+		let mut bobj = LocalObjBuilder::new();
 		bobj.method("assertThrow", assert_throw {});
 		bobj.method("paramNames", param_names {});
 		bobj.field("expPreserveOrder")
@@ -76,7 +80,8 @@ impl ContextInitializerT for ContextInitializer {
 		bobj.field("expBigint").value(cfg!(feature = "exp-bigint"));
 		bobj.field("expRegexp").value(cfg!(feature = "exp-regex"));
 
-		builder.bind("test", Thunk::evaluated(Val::Obj(bobj.build())));
+		let obj = bobj.build(s);
+		builder.bind("test", Thunk::evaluated(LocalVal::Obj(obj)));
 	}
 
 	fn as_any(&self) -> &dyn std::any::Any {

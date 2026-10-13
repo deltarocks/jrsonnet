@@ -8,19 +8,18 @@
 
 use std::fmt::Write as _;
 
-use jrsonnet_gcmodule::Trace;
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::{IStr, Leaf, Scope};
 use jrsonnet_types::ValType;
 use num_bigint::BigUint;
 use thiserror::Error;
 
 use crate::{
-	Error, ObjValue, Result, Val, bail,
+	Error, LocalObj, LocalVal, Result, bail,
 	error::{ErrorKind::*, format_found, suggest_object_fields},
 	typed::{Codepoint, FromUntyped},
 };
 
-#[derive(Debug, Clone, Error, Trace)]
+#[derive(Debug, Clone, Error, Leaf)]
 pub enum FormatError {
 	#[error("truncated format code")]
 	TruncatedFormatCode,
@@ -658,9 +657,10 @@ pub fn render_float_sci(
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn format_code(
+pub fn format_code<'s>(
+	s: &mut Scope<'s>,
 	out: &mut String,
-	value: &Val,
+	value: &LocalVal<'s>,
 	code: &Code<'_>,
 	width: u16,
 	precision: Option<u16>,
@@ -677,9 +677,9 @@ pub fn format_code(
 	let mut tmp_out = String::new();
 
 	match code.convtype {
-		ConvTypeV::String => tmp_out.push_str(&value.clone().to_string()?),
+		ConvTypeV::String => tmp_out.push_str(&value.to_string(s)?),
 		ConvTypeV::Decimal => {
-			let value = f64::from_untyped(value.clone())?;
+			let value = f64::from_untyped(s, value.clone())?;
 			render_decimal(
 				&mut tmp_out,
 				value <= -1.0,
@@ -691,7 +691,7 @@ pub fn format_code(
 			);
 		}
 		ConvTypeV::Octal => {
-			let value = f64::from_untyped(value.clone())?;
+			let value = f64::from_untyped(s, value.clone())?;
 			render_octal(
 				&mut tmp_out,
 				value <= -1.0,
@@ -704,7 +704,7 @@ pub fn format_code(
 			);
 		}
 		ConvTypeV::Hexadecimal => {
-			let value = f64::from_untyped(value.clone())?;
+			let value = f64::from_untyped(s, value.clone())?;
 			render_hexadecimal(
 				&mut tmp_out,
 				value,
@@ -717,7 +717,7 @@ pub fn format_code(
 			);
 		}
 		ConvTypeV::Scientific => {
-			let value = f64::from_untyped(value.clone())?;
+			let value = f64::from_untyped(s, value.clone())?;
 			render_float_sci(
 				&mut tmp_out,
 				value,
@@ -731,7 +731,7 @@ pub fn format_code(
 			);
 		}
 		ConvTypeV::Float => {
-			let value = f64::from_untyped(value.clone())?;
+			let value = f64::from_untyped(s, value.clone())?;
 			render_float(
 				&mut tmp_out,
 				value,
@@ -744,7 +744,7 @@ pub fn format_code(
 			);
 		}
 		ConvTypeV::Shorter => {
-			let value = f64::from_untyped(value.clone())?;
+			let value = f64::from_untyped(s, value.clone())?;
 			let fpprec = fpprec.max(1);
 			let exponent = shorter_exponent(value, fpprec);
 			if exponent < -4 || exponent >= i32::from(fpprec) {
@@ -774,11 +774,11 @@ pub fn format_code(
 			}
 		}
 		ConvTypeV::Char => match value.clone() {
-			v @ Val::Num(_) => {
-				let codepoint = Codepoint::from_untyped(v)?;
+			v @ LocalVal::Num(_) => {
+				let codepoint = Codepoint::from_untyped(s, v)?;
 				tmp_out.push(codepoint.try_char()?);
 			}
-			Val::Str(s) => {
+			LocalVal::Str(s) => {
 				let s = s.into_flat();
 				if s.chars().count() != 1 {
 					bail!("%c expected 1 char string, got {}", s.chars().count());
@@ -813,7 +813,7 @@ pub fn format_code(
 	Ok(())
 }
 
-pub fn format_arr(str: &str, mut values: &[Val]) -> Result<String> {
+pub fn format_arr<'s>(s: &mut Scope<'s>, str: &str, mut values: &[LocalVal<'s>]) -> Result<String> {
 	let codes = parse_codes(str)?;
 	let mut out = String::new();
 	let value_count = values.len();
@@ -831,7 +831,7 @@ pub fn format_arr(str: &str, mut values: &[Val]) -> Result<String> {
 						}
 						let value = &values[0];
 						values = &values[1..];
-						u16::from_untyped(value.clone())?
+						u16::from_untyped(s, value.clone())?
 					}
 					Width::Fixed(n) => n,
 				};
@@ -842,7 +842,7 @@ pub fn format_arr(str: &str, mut values: &[Val]) -> Result<String> {
 						}
 						let value = &values[0];
 						values = &values[1..];
-						Some(u16::from_untyped(value.clone())?)
+						Some(u16::from_untyped(s, value.clone())?)
 					}
 					Some(Width::Fixed(n)) => Some(n),
 					None => None,
@@ -850,7 +850,7 @@ pub fn format_arr(str: &str, mut values: &[Val]) -> Result<String> {
 
 				// %% should not consume a value
 				let value = if c.convtype == ConvTypeV::Percent {
-					&Val::Null
+					&LocalVal::Null
 				} else {
 					if values.is_empty() {
 						bail!(NotEnoughValues);
@@ -860,7 +860,7 @@ pub fn format_arr(str: &str, mut values: &[Val]) -> Result<String> {
 					value
 				};
 
-				format_code(&mut out, value, &c, width, precision)?;
+				format_code(s, &mut out, value, &c, width, precision)?;
 			}
 		}
 	}
@@ -875,18 +875,18 @@ pub fn format_arr(str: &str, mut values: &[Val]) -> Result<String> {
 	Ok(out)
 }
 
-fn get_dotted_field(obj: ObjValue, field: &str) -> Result<Val> {
-	let mut current = Val::Obj(obj);
+fn get_dotted_field<'s>(s: &mut Scope<'s>, obj: LocalObj<'s>, field: &str) -> Result<LocalVal<'s>> {
+	let mut current = LocalVal::Obj(obj);
 	let mut name_offset = 0;
 	for component in field.split('.') {
 		let end_offset = name_offset + component.len();
-		current = if let Val::Obj(obj) = current {
-			if let Some(value) = obj.get(component.into())? {
+		current = if let LocalVal::Obj(obj) = current {
+			if let Some(value) = obj.get(s, component.into())? {
 				value
 			} else {
 				let current = &field[name_offset..end_offset];
 				let full = &field[..name_offset];
-				let found = Box::new(suggest_object_fields(&obj, current.into()));
+				let found = Box::new(suggest_object_fields(s, obj, current.into()));
 				bail!(SubfieldNotFound {
 					current: current.into(),
 					full: full.into(),
@@ -906,7 +906,7 @@ fn get_dotted_field(obj: ObjValue, field: &str) -> Result<Val> {
 	Ok(current)
 }
 
-pub fn format_obj(str: &str, values: &ObjValue) -> Result<String> {
+pub fn format_obj<'s>(s: &mut Scope<'s>, str: &str, values: LocalObj<'s>) -> Result<String> {
 	let codes = parse_codes(str)?;
 	let mut out = String::new();
 
@@ -933,19 +933,19 @@ pub fn format_obj(str: &str, values: &ObjValue) -> Result<String> {
 				};
 
 				let value = if c.convtype == ConvTypeV::Percent {
-					Val::Null
+					LocalVal::Null
 				} else {
 					if f.is_empty() {
 						bail!(MappingKeysRequired);
 					}
-					if let Some(v) = values.get(f.clone())? {
+					if let Some(v) = values.get(s, f.clone())? {
 						v
 					} else {
-						get_dotted_field(values.clone(), &f)?
+						get_dotted_field(s, values, &f)?
 					}
 				};
 
-				format_code(&mut out, &value, &c, width, precision)?;
+				format_code(s, &mut out, &value, &c, width, precision)?;
 			}
 		}
 	}
@@ -955,6 +955,8 @@ pub fn format_obj(str: &str, values: &ObjValue) -> Result<String> {
 
 #[cfg(test)]
 pub mod test_format {
+	use jrsonnet_gc::with_scope;
+
 	use super::*;
 	use crate::NumValue;
 
@@ -970,8 +972,12 @@ pub mod test_format {
 		);
 	}
 
-	fn num(v: f64) -> Val {
-		Val::Num(NumValue::new(v).expect("finite"))
+	fn num(v: f64) -> LocalVal<'static> {
+		LocalVal::Num(NumValue::new(v).expect("finite"))
+	}
+
+	fn format_arr(str: &str, values: &[LocalVal<'static>]) -> Result<String> {
+		with_scope(|s| super::format_arr(s, str, values))
 	}
 
 	#[test]

@@ -3,18 +3,18 @@
 use std::{cell::RefCell, result::Result};
 
 use jrsonnet_evaluator::{
-	IStr, NumValue, ObjValue, Result as JrResult, SourcePath, SourceUrl, State, StateBuilder, Val,
+	Arr, Func, NumValue, Obj, Result as JrResult, SourcePath, SourceUrl, State, StateBuilder, Val,
+	apply_tla,
 	async_import::{ResolvedImportResolver, async_import},
 	error,
-	function::builtin::{NativeCallback, NativeCallbackHandler},
+	function::builtin::NativeCallbackHandler,
 	manifest::{JsonFormat, ManifestFormat, StringFormat, ToStringFormat, YamlStreamFormat},
-	tla::{TlaArg, apply_tla},
+	tla::TlaArg,
 	trace::PathResolver,
-	val::ArrValue,
 	with_state,
 };
 use jrsonnet_formatter::FormatOptions;
-use jrsonnet_gcmodule::Trace;
+use jrsonnet_gc::IStr;
 use jrsonnet_stdlib::{IniFormat, TomlFormat, XmlJsonmlFormat, YamlFormat};
 use jrsonnet_types::ValType;
 use js_sys::Reflect::get;
@@ -77,7 +77,11 @@ fn unwrap_val_ref(value: &JsValue) -> Result<<WasmVal as RefFromWasmAbi>::Anchor
 	if ptr == 0 {
 		return Err(JsValue::from_str("Val has been freed"));
 	}
-	Ok(unsafe { <WasmVal as RefFromWasmAbi>::ref_from_abi(ptr) })
+	Ok(unsafe {
+		<WasmVal as RefFromWasmAbi>::ref_from_abi(wasm_bindgen::__rt::WasmPtr::from_usize(
+			ptr as usize,
+		))
+	})
 }
 
 fn js_resolver_error(prefix: &str, e: JsValue) -> JsValue {
@@ -161,12 +165,8 @@ impl WasmVal {
 		}
 	}
 	fn run<R>(&self, f: impl FnOnce(&Val) -> R) -> R {
-		if let Some(state) = &self.state {
-			let _guard = state.try_enter();
-			f(&self.val)
-		} else {
-			f(&self.val)
-		}
+		let _guard = self.state.as_ref().map(State::enter_nested);
+		f(&self.val)
 	}
 	fn manifest_with(&self, format: impl ManifestFormat) -> Result<String, JsValue> {
 		self.run(|v| v.manifest(format))
@@ -174,7 +174,7 @@ impl WasmVal {
 	}
 }
 
-#[wasm_bindgen(js_class = Val)]
+#[wasm_bindgen(js_class = LocalVal)]
 impl WasmVal {
 	pub fn null() -> Self {
 		Self::new(Val::Null)
@@ -211,9 +211,7 @@ impl WasmVal {
 		}
 	}
 	pub fn arr(items: Vec<WasmVal>) -> Self {
-		Self::new(Val::arr(
-			items.into_iter().map(|v| v.val).collect::<Vec<_>>(),
-		))
+		Self::new(Val::arr(items.into_iter().map(|v| v.val)))
 	}
 	pub fn func(
 		params: Vec<String>,
@@ -221,8 +219,7 @@ impl WasmVal {
 		#[wasm_bindgen(unchecked_param_type = "(...args: Val[]) => Val")]
 		callback: js_sys::Function,
 	) -> Self {
-		#[allow(deprecated)]
-		Self::new(Val::function(NativeCallback::new(
+		Self::new(Val::function(Func::native(
 			params,
 			JsHandler { func: callback },
 		)))
@@ -260,7 +257,7 @@ impl WasmVal {
 	}
 	#[wasm_bindgen(js_name = asString)]
 	pub fn as_string(&self) -> Option<String> {
-		self.val.as_str().map(|s| s.to_string())
+		self.val.as_str().map(ToString::to_string)
 	}
 	#[wasm_bindgen(js_name = asArr)]
 	pub fn as_arr(&self) -> Option<WasmArrValue> {
@@ -292,7 +289,7 @@ impl WasmVal {
 				.as_string()
 				.ok_or_else(|| JsValue::from_str("TLA arg key must be a string"))?;
 			let value = unwrap_val_ref(&pair.get(1))?;
-			map.insert(key.into(), TlaArg::Val(value.val.clone()));
+			map.insert(key.into(), TlaArg::LocalVal(value.val.clone()));
 		}
 		let val = self.val.clone();
 		self.run(|_| apply_tla(&map, val))
@@ -366,28 +363,23 @@ impl WasmVal {
 	}
 }
 
-#[wasm_bindgen(js_name = ArrValue)]
+#[wasm_bindgen(js_name = LocalArr)]
 pub struct WasmArrValue {
-	arr: ArrValue,
+	arr: Arr,
 	state: Option<State>,
 }
 
-#[wasm_bindgen(js_class = ArrValue)]
+#[wasm_bindgen(js_class = LocalArr)]
 impl WasmArrValue {
 	#[wasm_bindgen(getter)]
 	pub fn length(&self) -> u32 {
 		self.arr.len32()
 	}
 	pub fn at(&self, index: u32) -> Result<Option<WasmVal>, JsValue> {
-		let result = self.state.as_ref().map_or_else(
-			|| self.arr.get32(index),
-			|state| {
-				let _guard = state.try_enter();
-				self.arr.get32(index)
-			},
-		);
-		result
-			.map(|opt: Option<Val>| {
+		let _guard = self.state.as_ref().map(State::enter_nested);
+		self.arr
+			.get32(index)
+			.map(|opt| {
 				opt.map(|v| WasmVal {
 					val: v,
 					state: self.state.clone(),
@@ -397,13 +389,13 @@ impl WasmArrValue {
 	}
 }
 
-#[wasm_bindgen(js_name = ObjValue)]
+#[wasm_bindgen(js_name = LocalObj)]
 pub struct WasmObjValue {
-	obj: ObjValue,
+	obj: Obj,
 	state: Option<State>,
 }
 
-#[wasm_bindgen(js_class = ObjValue)]
+#[wasm_bindgen(js_class = LocalObj)]
 impl WasmObjValue {
 	pub fn keys(&self) -> Vec<String> {
 		self.obj
@@ -416,14 +408,10 @@ impl WasmObjValue {
 			.collect()
 	}
 	pub fn get(&self, key: String) -> Result<Option<WasmVal>, JsValue> {
-		let result = if let Some(state) = &self.state {
-			let _guard = state.try_enter();
-			self.obj.get(key.into())
-		} else {
-			self.obj.get(key.into())
-		};
-		result
-			.map(|opt: Option<Val>| {
+		let _guard = self.state.as_ref().map(State::enter_nested);
+		self.obj
+			.get(key.into())
+			.map(|opt| {
 				opt.map(|v| WasmVal {
 					val: v,
 					state: self.state.clone(),
@@ -433,9 +421,7 @@ impl WasmObjValue {
 	}
 }
 
-#[derive(Trace)]
 struct JsHandler {
-	#[trace(skip)]
 	func: js_sys::Function,
 }
 
@@ -499,7 +485,6 @@ impl WasmState {
 
 	#[wasm_bindgen(js_name = evaluateSnippet)]
 	pub fn evaluate_snippet(&self, name: &str, snippet: &str) -> Result<WasmVal, JsValue> {
-		let _guard = self.state.enter();
 		self.state
 			.evaluate_snippet(name, snippet)
 			.map(|v| WasmVal::with_state(v, self.state.clone()))
@@ -535,7 +520,6 @@ impl WasmState {
 			None => SourcePath::default(),
 		};
 		let path = async_import(self.state.clone(), resolver, &from, &path.as_str()).await?;
-		let _guard = self.state.enter();
 		self.state
 			.import_resolved(path)
 			.map(|v| WasmVal::with_state(v, self.state.clone()))

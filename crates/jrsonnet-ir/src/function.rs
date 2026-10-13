@@ -5,11 +5,10 @@
 
 use std::{fmt, ops::Deref, rc::Rc};
 
-use jrsonnet_gcmodule::Acyclic;
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::{IStr, Leaf};
 
 /// Function parameter name.
-#[derive(Clone, Acyclic, Debug, PartialEq, Eq)]
+#[derive(Clone, Leaf, Debug, PartialEq, Eq)]
 pub enum ParamName {
 	/// Unnamed (only possible with `exp-destruct`).
 	Unnamed,
@@ -52,7 +51,7 @@ impl fmt::Display for ParamName {
 }
 
 /// Parameter default value description.
-#[derive(Clone, Copy, Debug, Acyclic, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Leaf, PartialEq, Eq)]
 pub enum ParamDefault {
 	/// No default exists.
 	None,
@@ -78,7 +77,7 @@ impl fmt::Display for ParamDefault {
 }
 
 /// Function parameter for argument matching purposes.
-#[derive(Clone, Acyclic, Debug, PartialEq, Eq)]
+#[derive(Clone, Leaf, Debug, PartialEq, Eq)]
 pub struct ParamParse {
 	name: ParamName,
 	default: ParamDefault,
@@ -108,7 +107,7 @@ impl fmt::Display for ParamParse {
 }
 
 /// Function definition signature internals.
-#[derive(Debug, Clone, Acyclic, PartialEq, Eq)]
+#[derive(Debug, Clone, Leaf, PartialEq, Eq)]
 pub struct FunctionSignature(Rc<[ParamParse]>);
 impl Deref for FunctionSignature {
 	type Target = [ParamParse];
