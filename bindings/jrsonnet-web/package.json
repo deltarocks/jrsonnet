@@ -6,7 +6,7 @@
 		"wasmbuild:normal": "wasmbuild -p jrsonnet-web --skip-opt",
 		"wasmbuild:experimental": "wasmbuild -p jrsonnet-web --skip-opt --out lib-exp --features experimental",
 		"wasmbuild": "pnpm run wasmbuild:normal && pnpm run wasmbuild:experimental",
-		"prepack": "pnpm run wasmbuild && pnpm-prepare"
+		"prepack": "pnpm run wasmbuild && raphus"
 	},
 	"dependencies": {
 		"@std/assert": "jsr:^1.0.19"
@@ -25,8 +25,8 @@
 		"useTabs": true
 	},
 	"devDependencies": {
+		"@deltarocks/raphus": "^0.1.0",
 		"@dodoland/wasmbuild": "0.0.0",
-		"pnpm-prepare": "link:../../../../contrib/pnpm-prepare",
 		"typescript": "^7.0.2"
 	},
 	"publishConfig": {
