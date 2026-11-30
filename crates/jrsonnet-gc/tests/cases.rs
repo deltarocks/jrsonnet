@@ -71,6 +71,10 @@ cases!(
 	dyn_objects,
 	gc_map,
 	heap_copy,
+	frozen_containers,
+	take_slice,
+	builder_window,
+	projections,
 	old_to_young,
 	old_to_young_batch,
 	inline_slots,
@@ -124,5 +128,5 @@ fn unrooted_objects_move() {
 
 #[test]
 fn all_cases_listed() {
-	assert_eq!(common::CASES.len(), 19);
+	assert_eq!(common::CASES.len(), 23);
 }

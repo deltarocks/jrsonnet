@@ -22,14 +22,43 @@ use crate::{
 	thread,
 };
 
+/// Heap tuning options.
+///
+/// Passed to [`Heap::new`], [`configure_thread`](crate::configure_thread) or
+/// [`set_default_config`](crate::set_default_config).
 #[derive(Clone, Debug)]
 pub struct Config {
+	/// Heap size in bytes, below which a full collection is not triggered.
+	///
+	/// Default: 4 MiB.
 	pub min_heap: usize,
+	/// Bytes allocated between the collections of the young generation,
+	/// capped by `min_heap`. Only used by the mark-sweep backend.
+	///
+	/// Default: 1 MiB.
 	pub nursery: usize,
+	/// After a full collection, the next one is triggered when the heap grows
+	/// to the surviving size multiplied by this factor.
+	///
+	/// Default: 2.0.
 	pub growth: f64,
+	/// Run a collection on every Nth allocation, for testing.
+	///
+	/// Default: disabled, every allocation with the `gc-stress` feature.
 	pub stress_every: Option<NonZeroU32>,
+	/// Keep the freed memory poisoned instead of reusing it, to catch
+	/// use-after-free in tests. Only used by the mark-sweep backend.
+	///
+	/// Default: disabled, enabled with the `gc-stress` feature.
 	pub poison_freed: bool,
+	/// Number of the collector worker threads. Only used by the mmtk backend.
+	///
+	/// Default: chosen by mmtk.
 	pub threads: Option<NonZeroUsize>,
+	/// Fixed heap size in bytes, replaces the `min_heap`/`growth` based
+	/// trigger. Only used by the mmtk backend.
+	///
+	/// Default: not limited.
 	pub max_heap: Option<usize>,
 }
 
@@ -51,14 +80,25 @@ impl Default for Config {
 	}
 }
 
+/// Error of heap creation and management.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeapError {
+	/// Another heap is alive on this thread.
 	ThreadBusy,
+	/// Another heap is alive in this process, the mmtk backend only supports
+	/// one at a time.
 	ProcessBusy,
+	/// mmtk is already initialized in this process with a different
+	/// configuration.
 	ConfigMismatch,
+	/// The heap of this thread is already created, so it can no longer be
+	/// configured.
 	AlreadyInitialized,
+	/// The heap of this thread is in use by an active scope.
 	InScope,
+	/// The heap of this thread is owned by a [`Heap`] handle.
 	OwnedByHandle,
+	/// The thread is exiting, and its heap is already destroyed.
 	ThreadExiting,
 }
 
@@ -81,23 +121,51 @@ impl fmt::Display for HeapError {
 
 impl Error for HeapError {}
 
+/// Heap statistics, see [`stats`](crate::stats).
+///
+/// Fields of type `Option` are only reported by some of the backends.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
+	/// Number of collections, both minor and full.
 	pub gcs: u64,
+	/// Number of full collections.
 	pub full_gcs: Option<u64>,
+	/// Total number of objects ever allocated.
 	pub alloc_objects: u64,
+	/// Total size of objects ever allocated, in bytes.
 	pub alloc_bytes: u64,
+	/// Number of objects whose drop glue was run.
 	pub drops: u64,
+	/// Total time spent in collections.
 	pub gc_time: Duration,
+	/// Number of objects currently occupying the heap.
 	pub live_objects: Option<u64>,
+	/// Size of objects currently occupying the heap, in bytes.
 	pub live_bytes: Option<u64>,
+	/// Largest heap size observed after a collection, in bytes.
 	pub peak_live_bytes: Option<u64>,
+	/// Current size of the root stack.
 	pub roots: usize,
+	/// Number of alive [`Global`](crate::Global) handles.
 	pub globals: usize,
+	/// Number of objects with drop glue, which is yet to be run.
 	pub drop_tracked: usize,
+	/// Number of strings in the interning pool.
 	pub strings: usize,
 }
 
+/// Explicitly owned gc heap.
+///
+/// The heap is installed as the heap of the current thread, so it is used by
+/// [`with_scope`](crate::with_scope), string interning and [`Global`]s for as
+/// long as the handle is alive. It is an alternative to the heap created
+/// lazily on first use, when the lifetime of the heap needs to be controlled.
+///
+/// The heap is destroyed when the handle is dropped. If a scope of the heap
+/// is still active at that point, the destruction is postponed until the
+/// thread exits (or until [`teardown_thread`](crate::teardown_thread)).
+///
+/// [`Global`]: crate::Global
 pub struct Heap {
 	inner: NonNull<HeapInner>,
 	_marker: PhantomData<*const ()>,
@@ -120,7 +188,6 @@ pub(crate) struct HeapInner {
 	pending: UnsafeCell<Vec<RawGc>>,
 	phase: Cell<Phase>,
 	depth: Cell<u32>,
-	#[cfg(debug_assertions)]
 	no_gc: Cell<u32>,
 	stress_every: Option<NonZeroU32>,
 	allocs_since_stress: Cell<u32>,
@@ -131,6 +198,12 @@ pub(crate) struct HeapInner {
 }
 
 impl Heap {
+	/// Creates a heap, and installs it as the heap of the current thread.
+	///
+	/// # Errors
+	///
+	/// [`HeapError::ThreadBusy`] if the thread already has a heap, or the
+	/// error of the backend initialization.
 	pub fn new(config: Config) -> Result<Self, HeapError> {
 		Ok(Self {
 			inner: thread::install_owned(&config)?,
@@ -142,16 +215,21 @@ impl Heap {
 		unsafe { self.inner.as_ref() }
 	}
 
+	/// Runs `f` with a root scope of this heap.
+	///
+	/// Nothing rooted in the scope can be returned from `f`.
 	pub fn scope<R>(&mut self, f: impl for<'s> FnOnce(&mut Scope<'s>) -> R) -> R {
 		let mut storage = crate::ScopeStorage::new(self);
 		let mut scope = storage.enter();
 		f(&mut scope)
 	}
 
+	/// Runs a full garbage collection.
 	pub fn collect(&mut self) {
 		self.inner().collect();
 	}
 
+	/// Statistics of this heap.
 	pub fn stats(&self) -> Stats {
 		self.inner().stats()
 	}
@@ -172,16 +250,19 @@ impl Drop for PhaseGuard<'_> {
 }
 
 pub(crate) struct NoGcGuard<'a> {
-	#[cfg(debug_assertions)]
 	heap: &'a HeapInner,
-	#[cfg(not(debug_assertions))]
-	_heap: PhantomData<&'a HeapInner>,
+}
+
+impl NoGcGuard<'_> {
+	pub(crate) fn finish(self) {
+		self.heap.no_gc.set(self.heap.no_gc.get() - 1);
+		std::mem::forget(self);
+	}
 }
 
 impl Drop for NoGcGuard<'_> {
 	fn drop(&mut self) {
-		#[cfg(debug_assertions)]
-		self.heap.no_gc.set(self.heap.no_gc.get() - 1);
+		std::process::abort();
 	}
 }
 
@@ -208,7 +289,6 @@ impl HeapInner {
 			pending: UnsafeCell::new(Vec::new()),
 			phase: Cell::new(Phase::Idle),
 			depth: Cell::new(0),
-			#[cfg(debug_assertions)]
 			no_gc: Cell::new(0),
 			stress_every: config.stress_every,
 			allocs_since_stress: Cell::new(0),
@@ -261,18 +341,8 @@ impl HeapInner {
 
 	#[inline]
 	pub(crate) fn no_gc(&self) -> NoGcGuard<'_> {
-		#[cfg(debug_assertions)]
-		{
-			self.no_gc.set(self.no_gc.get() + 1);
-			NoGcGuard { heap: self }
-		}
-		#[cfg(not(debug_assertions))]
-		NoGcGuard { _heap: PhantomData }
-	}
-
-	fn assert_gc_allowed(&self) {
-		#[cfg(debug_assertions)]
-		assert!(self.no_gc.get() == 0, "gc point inside a no-gc region");
+		self.no_gc.set(self.no_gc.get() + 1);
+		NoGcGuard { heap: self }
 	}
 
 	pub(crate) fn roots_len(&self) -> usize {
@@ -344,11 +414,17 @@ impl HeapInner {
 
 	pub(crate) fn alloc_raw(&self, layout: Layout, movable: bool) -> RawGc {
 		debug_assert!(self.is_idle(), "allocation during garbage collection");
-		self.assert_gc_allowed();
 		self.maybe_stress();
 		if self.backend().should_collect() {
 			self.collect_with(false);
 		}
+		#[cfg(feature = "mmtk")]
+		let raw = if self.no_gc.get() == 0 {
+			self.backend().alloc(layout, movable)
+		} else {
+			self.backend().alloc_nogc(layout)
+		};
+		#[cfg(not(feature = "mmtk"))]
 		let raw = self.backend().alloc(layout, movable);
 		if !unsafe { self.pending_unsync() }.is_empty() {
 			self.drain_pending();
@@ -415,10 +491,9 @@ impl HeapInner {
 	}
 
 	fn collect_with(&self, full: bool) {
-		if !self.is_idle() {
+		if !self.is_idle() || self.no_gc.get() != 0 {
 			return;
 		}
-		self.assert_gc_allowed();
 		self.phase.set(Phase::Collecting);
 		let abort = AbortOnUnwind;
 		let start = Instant::now();

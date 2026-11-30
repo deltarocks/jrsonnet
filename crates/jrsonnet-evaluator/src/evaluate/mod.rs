@@ -24,7 +24,7 @@ use crate::{
 		prepared::{PreparedCall, PreparedFuncVal},
 	},
 	in_frame,
-	lir::{Code, ExprId, HeapLir, Lir},
+	lir::{Code, ExprId, HeapLir, Lir, LirExt as _, project_variant},
 	typed::{BoundedUsize, FromUntyped as _},
 	val::{HeapVal, StrValue, Thunk, ThunkValue},
 	with_state,
@@ -146,7 +146,7 @@ impl ExprThunk {
 		else {
 			unreachable!();
 		};
-		let state = match evaluate(c, ctx, Lir::new(code, id)) {
+		let state = match evaluate(c, ctx, Lir::new(code).expr(id)) {
 			Ok(v) => ExprThunkStateRooted::Computed(v),
 			Err(e) => ExprThunkStateRooted::Errored(c.alloc(ErrorBox(e))),
 		};
@@ -165,7 +165,7 @@ pub(crate) fn expr_thunk<'s, T: ?Sized>(
 		ExprThunkRooted {
 			state: ExprThunkStateRooted::Waiting {
 				ctx,
-				code: at.code_local(),
+				code: at.owner(),
 				id,
 			},
 		},
@@ -225,7 +225,7 @@ pub fn evaluate<'s>(
 				evaluate_binary_op(s, ctx, expr.expr(*lhs), *op, expr.expr(*rhs))?
 			}
 			LExpr::LocalExpr(l) => {
-				ctx = enter_local(s, ctx, expr.project(&**l));
+				ctx = enter_local(s, ctx, project_variant!(expr, LExpr::LocalExpr(l) => &**l));
 				expr = expr.expr(l.body);
 				continue;
 			}
@@ -252,8 +252,12 @@ pub fn evaluate<'s>(
 				LocalVal::Null
 			}
 			LExpr::Error(..) => evaluate_error(s, ctx, expr)?,
-			LExpr::AssertExpr { assert, rest } => {
-				evaluate_assert(s, ctx, expr.project(assert))?;
+			LExpr::AssertExpr { rest, .. } => {
+				evaluate_assert(
+					s,
+					ctx,
+					project_variant!(expr, LExpr::AssertExpr { assert, .. } => assert),
+				)?;
 				expr = expr.expr(*rest);
 				continue;
 			}
@@ -262,7 +266,7 @@ pub fn evaluate<'s>(
 				s,
 				ctx,
 				func.name.clone().unwrap_or_else(names::anonymous),
-				expr.project(&**func),
+				project_variant!(expr, LExpr::Function(func) => &**func),
 			),
 			LExpr::IdentityFunction => LocalVal::Func(LocalFunc::identity()),
 			LExpr::Apply {
@@ -273,26 +277,36 @@ pub fn evaluate<'s>(
 				s,
 				ctx,
 				expr.expr(*applicable),
-				expr.project(&args.value),
+				project_variant!(expr, LExpr::Apply { args, .. } => &args.value),
 				CallLocation::new(&args.span),
 				*tailstrict,
 			)?,
-			LExpr::Index { indexable, parts } => evaluate_index(
+			LExpr::Index { indexable, .. } => evaluate_index(
 				s,
 				ctx,
 				expr.expr(*indexable),
-				expr.project(parts.as_slice()),
+				project_variant!(expr, LExpr::Index { parts, .. } => parts.as_slice()),
 			)?,
-			LExpr::Obj(body) => evaluate_obj_body(s, None, ctx, expr.project(body))?,
-			LExpr::ObjExtend(lhs, body) => {
+			LExpr::Obj(_) => evaluate_obj_body(
+				s,
+				None,
+				ctx,
+				project_variant!(expr, LExpr::Obj(body) => body),
+			)?,
+			LExpr::ObjExtend(lhs, _) => {
 				let lhs_val = evaluate(s, ctx, expr.expr(*lhs))?;
+				let body = project_variant!(expr, LExpr::ObjExtend(_, body) => body);
 				let LocalVal::Obj(lhs_obj) = lhs_val else {
-					let rhs = evaluate_obj_body(s, None, ctx, expr.project(body))?;
+					let rhs = evaluate_obj_body(s, None, ctx, body)?;
 					return evaluate_add_op(s, &lhs_val, &rhs);
 				};
-				evaluate_obj_body(s, Some(lhs_obj), ctx, expr.project(body))?
+				evaluate_obj_body(s, Some(lhs_obj), ctx, body)?
 			}
-			LExpr::ArrComp(comp) => evaluate_arr_comp(s, ctx, expr.project(&**comp))?,
+			LExpr::ArrComp(_) => evaluate_arr_comp(
+				s,
+				ctx,
+				project_variant!(expr, LExpr::ArrComp(comp) => &**comp),
+			)?,
 			LExpr::Slice(..) => evaluate_slice(s, ctx, expr)?,
 			LExpr::Super => LocalVal::Obj(
 				ctx.try_sup_this(s)?
@@ -307,16 +321,16 @@ pub fn evaluate<'s>(
 #[inline(never)]
 fn enter_local<'s>(s: &mut Scope<'s>, ctx: Context<'s>, l: Lir<'s, LLocalExpr>) -> Context<'s> {
 	ctx.enter_frame(s, &l.frame_shape, |s, fill, ctx| {
-		fill_letrec_binds(s, fill, ctx, l.project(l.get().binds.as_slice()));
+		fill_letrec_binds(s, fill, ctx, l.project(|l| l.binds.as_slice()));
 	})
 }
 
 #[inline(never)]
 fn evaluate_arr_const<'s>(s: &mut Scope<'s>, expr: Lir<'s>) -> LocalVal<'s> {
-	let LExpr::ArrConst(items) = expr.get() else {
-		unreachable!()
-	};
-	LocalVal::Arr(LocalArr::new(s, expr.project(items.as_slice())))
+	LocalVal::Arr(LocalArr::new(
+		s,
+		project_variant!(expr, LExpr::ArrConst(items) => items.as_slice()),
+	))
 }
 
 #[inline(never)]
@@ -335,7 +349,11 @@ fn evaluate_arr<'s>(s: &mut Scope<'s>, ctx: Context<'s>, expr: Lir<'s>) -> Local
 		}
 		return LocalVal::Arr(LocalArr::eager(s, out));
 	}
-	LocalVal::Arr(LocalArr::expr(s, inner, expr.project(&**items)))
+	LocalVal::Arr(LocalArr::expr(
+		s,
+		inner,
+		project_variant!(expr, LExpr::Arr { items, .. } => &**items),
+	))
 }
 
 #[inline(never)]
@@ -491,10 +509,10 @@ fn evaluate_index<'s>(
 	indexable: Lir<'s>,
 	parts: Lir<'s, [LIndexPart]>,
 ) -> Result<LocalVal<'s>> {
-	let mut iter = parts.get().iter();
+	let mut iter = parts.iter();
 	let mut indexable = if matches!(indexable.get(), LExpr::Super) {
 		let part = iter.next().expect("at least part should exist");
-		match evaluate_super_index(s, ctx, parts.project(part))? {
+		match evaluate_super_index(s, ctx, part)? {
 			Some(v) => v,
 			None => return Ok(LocalVal::Null),
 		}
@@ -642,16 +660,24 @@ fn evaluate_obj_body<'s>(
 	body: Lir<'s, LObjBody>,
 ) -> Result<LocalVal<'s>> {
 	match body.get() {
-		LObjBody::MemberList(members) => {
-			evaluate_obj_members(s, super_obj, ctx, body.project(members))
-		}
-		LObjBody::StaticMembers(members) => Ok(evaluate_static_obj_members(
+		LObjBody::MemberList(_) => evaluate_obj_members(
 			s,
 			super_obj,
 			ctx,
-			body.project(&**members),
+			project_variant!(body, LObjBody::MemberList(members) => &**members),
+		),
+		LObjBody::StaticMembers(_) => Ok(evaluate_static_obj_members(
+			s,
+			super_obj,
+			ctx,
+			project_variant!(body, LObjBody::StaticMembers(members) => &**members),
 		)),
-		LObjBody::ObjComp(comp) => evaluate_obj_comp(s, super_obj, ctx, body.project(&**comp)),
+		LObjBody::ObjComp(_) => evaluate_obj_comp(
+			s,
+			super_obj,
+			ctx,
+			project_variant!(body, LObjBody::ObjComp(comp) => &**comp),
+		),
 	}
 }
 
@@ -677,12 +703,9 @@ pub fn evaluate_field_member_unbound<'s>(
 	field: Lir<'s, LFieldMember>,
 ) -> Result<()> {
 	let LFieldMember {
-		name,
-		plus,
-		visibility,
-		value,
+		plus, visibility, ..
 	} = field.get();
-	let Some(name) = evaluate_field_name(s, ctx, field.project(name))? else {
+	let Some(name) = evaluate_field_name(s, ctx, field.project(|f| &f.name))? else {
 		return Ok(());
 	};
 
@@ -694,7 +717,7 @@ pub fn evaluate_field_member_unbound<'s>(
 			s,
 			UnboundValueRooted {
 				uctx,
-				value: field.project(value),
+				value: field.project(|f| &f.value),
 			},
 		))
 }
@@ -706,12 +729,12 @@ pub fn evaluate_field_member_static<'s>(
 	field: Lir<'s, LFieldMember>,
 ) -> Result<()> {
 	let LFieldMember {
-		name,
 		plus,
 		visibility,
 		value,
+		..
 	} = field.get();
-	let Some(name) = evaluate_field_name(s, field_ctx, field.project(name))? else {
+	let Some(name) = evaluate_field_name(s, field_ctx, field.project(|f| &f.name))? else {
 		return Ok(());
 	};
 
@@ -740,10 +763,10 @@ fn evaluate_static_obj_members<'s>(
 			ctx,
 			&members.frame_shape,
 			members.this,
-			members.project(members.get().locals.as_slice()),
+			members.project(|m| m.locals.as_slice()),
 			true,
 		);
-		for binding in &members.get().bindings {
+		for binding in members.project(|m| m.bindings.as_slice()).iter() {
 			if let Some(v) = evaluate_trivial(members.code().expr(binding.1)) {
 				bindings.push(MaybeUnbound::value(v));
 				continue;
@@ -752,24 +775,18 @@ fn evaluate_static_obj_members<'s>(
 				s,
 				UnboundValueRooted {
 					uctx,
-					value: members.project(binding),
+					value: binding,
 				},
 			));
 		}
-		members.get().asserts.as_ref().map(|a| {
-			s.alloc_dyn::<dyn ObjectAssertion, _>(ObjectAssertUnboundRooted {
-				uctx,
-				asserts: members.project(&**a),
+		members
+			.try_project(|m| m.asserts.as_deref())
+			.map(|asserts| {
+				s.alloc_dyn::<dyn ObjectAssertion, _>(ObjectAssertUnboundRooted { uctx, asserts })
 			})
-		})
 	} else {
 		let a_ctx = ctx.enter_frame(s, &members.frame_shape, |s, fill, ctx| {
-			fill_letrec_binds(
-				s,
-				fill,
-				ctx,
-				members.project(members.get().locals.as_slice()),
-			);
+			fill_letrec_binds(s, fill, ctx, members.project(|m| m.locals.as_slice()));
 		});
 		for binding in &members.get().bindings {
 			let value = members.expr(binding.1);
@@ -781,10 +798,8 @@ fn evaluate_static_obj_members<'s>(
 			bindings.push(MaybeUnbound::Bound(expr_thunk(s, env, members, binding.1)));
 		}
 		members
-			.get()
-			.asserts
-			.as_ref()
-			.map(|a| evaluate_object_assertions_static(s, a_ctx, members.project(&**a)))
+			.try_project(|m| m.asserts.as_deref())
+			.map(|a| evaluate_object_assertions_static(s, a_ctx, a))
 	};
 
 	let mut builder = LocalObjBuilder::with_capacity(0);
@@ -792,7 +807,7 @@ fn evaluate_static_obj_members<'s>(
 		builder.with_super(sup);
 	}
 	let core = s.alloc_dyn::<dyn ObjectCore, _>(StaticShapeOopObject::rooted(
-		members.project(&members.get().shape),
+		members.project(|m| &m.shape),
 		bindings,
 		assertion,
 	));
@@ -819,36 +834,24 @@ fn evaluate_obj_members<'s>(
 			ctx,
 			&members.frame_shape,
 			members.this,
-			members.project(members.get().locals.as_slice()),
+			members.project(|m| m.locals.as_slice()),
 			true,
 		);
-		for field in &members.get().fields {
-			evaluate_field_member_unbound(s, &mut builder, ctx, uctx, members.project(field))?;
+		for field in members.project(|m| m.fields.as_slice()).iter() {
+			evaluate_field_member_unbound(s, &mut builder, ctx, uctx, field)?;
 		}
-		if let Some(asserts_block) = &members.get().asserts {
-			builder.assert_with(
-				s,
-				ObjectAssertUnboundRooted {
-					uctx,
-					asserts: members.project(&**asserts_block),
-				},
-			);
+		if let Some(asserts) = members.try_project(|m| m.asserts.as_deref()) {
+			builder.assert_with(s, ObjectAssertUnboundRooted { uctx, asserts });
 		}
 	} else {
 		let a_ctx = ctx.enter_frame(s, &members.frame_shape, |s, fill, ctx| {
-			fill_letrec_binds(
-				s,
-				fill,
-				ctx,
-				members.project(members.get().locals.as_slice()),
-			);
+			fill_letrec_binds(s, fill, ctx, members.project(|m| m.locals.as_slice()));
 		});
-		for field in &members.get().fields {
-			evaluate_field_member_static(s, &mut builder, ctx, a_ctx, members.project(field))?;
+		for field in members.project(|m| m.fields.as_slice()).iter() {
+			evaluate_field_member_static(s, &mut builder, ctx, a_ctx, field)?;
 		}
-		if let Some(asserts_block) = &members.get().asserts {
-			let assertion =
-				evaluate_object_assertions_static(s, a_ctx, members.project(&**asserts_block));
+		if let Some(asserts) = members.try_project(|m| m.asserts.as_deref()) {
+			let assertion = evaluate_object_assertions_static(s, a_ctx, asserts);
 			builder.assert(assertion);
 		}
 	}
@@ -892,8 +895,8 @@ fn evaluate_asserts<'s>(
 	ctx: Context<'s>,
 	asserts: Lir<'s, LObjAsserts>,
 ) -> Result<()> {
-	for assert in &asserts.get().asserts {
-		evaluate_assert(s, ctx, asserts.project(assert))?;
+	for assert in asserts.project(|a| a.asserts.as_slice()).iter() {
+		evaluate_assert(s, ctx, assert)?;
 	}
 	Ok(())
 }

@@ -1,6 +1,6 @@
 use std::any::Any;
 
-use jrsonnet_gc::{Scope, Trace};
+use jrsonnet_gc::{GcFree, Scope, Trace};
 use jrsonnet_ir::function::{FunctionSignature, ParamDefault, ParamName, ParamParse};
 
 use super::CallLocation;
@@ -67,7 +67,7 @@ pub trait StaticBuiltin: Builtin + Sized {
 pub struct NativeCallback {
 	#[gc(leaf)]
 	pub(crate) params: FunctionSignature,
-	#[gc(unsafe_skip)]
+	#[gc(leaf)]
 	handler: Box<dyn NativeCallbackHandler>,
 }
 impl NativeCallback {
@@ -117,6 +117,7 @@ impl Builtin for NativeCallback {
 	}
 }
 
-pub trait NativeCallbackHandler: 'static {
+pub trait NativeCallbackHandler: GcFree + 'static {
 	fn call(&self, args: &[Val]) -> Result<Val>;
 }
+jrsonnet_gc::gc_free_dyn!(dyn NativeCallbackHandler);

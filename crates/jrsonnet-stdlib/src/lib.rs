@@ -16,7 +16,9 @@ use jrsonnet_evaluator::{
 	typed::SerializeTypedObj as _,
 	val::HeapVal,
 };
-use jrsonnet_gc::{GcMap, Global, HeapIStr, IStr, Local, Member, Scope, Trace, with_scope};
+use jrsonnet_gc::{
+	GcCellMap, GcFree, Global, HeapIStr, IStr, Leaf, Local, Member, Scope, Trace, with_scope,
+};
 use jrsonnet_macros::{IntoUntyped, Typed};
 pub use manifest::*;
 pub use math::*;
@@ -454,10 +456,12 @@ pub fn stdlib_uncached<'s>(s: &mut Scope<'s>, settings: Local<'s, HeapSettings>)
 	builder.build(s)
 }
 
-pub trait TracePrinter {
+pub trait TracePrinter: GcFree {
 	fn print_trace(&self, loc: CallLocation, value: IStr);
 }
+jrsonnet_gc::gc_free_dyn!(dyn TracePrinter);
 
+#[derive(Clone, Leaf)]
 pub struct StdTracePrinter {
 	resolver: PathResolver,
 }
@@ -520,14 +524,14 @@ impl<'s> ExtVar<'s> {
 #[gc(drop = deferred, no_root, rooted_names(HeapVal = LocalVal))]
 pub struct HeapSettings {
 	/// Used for `std.extVar`
-	ext_vars: GcMap<HeapIStr, Member<HeapExtVar>>,
+	ext_vars: GcCellMap<HeapIStr, Member<HeapExtVar>>,
 	/// Used for `std.native`
-	ext_natives: GcMap<HeapIStr, HeapVal>,
+	ext_natives: GcCellMap<HeapIStr, HeapVal>,
 	/// Used for `std.trace`
-	#[gc(unsafe_skip)]
+	#[gc(leaf)]
 	trace_printer: Rc<dyn TracePrinter>,
 	/// Used for `std.thisFile`
-	#[gc(unsafe_skip)]
+	#[gc(leaf)]
 	path_resolver: PathResolver,
 }
 

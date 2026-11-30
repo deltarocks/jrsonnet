@@ -101,10 +101,23 @@ pub(crate) fn release_owned(heap: NonNull<HeapInner>) {
 	}
 }
 
+/// Sets the process-wide configuration, which is used for the heaps created
+/// lazily, unless overridden by [`configure_thread`].
+///
+/// # Errors
+///
+/// Returns the config back if the default was already set.
 pub fn set_default_config(config: Config) -> Result<(), Config> {
 	DEFAULT_CONFIG.set(config)
 }
 
+/// Sets the configuration for the lazily created heap of the current thread.
+///
+/// Should be called before the first use of the heap.
+///
+/// # Errors
+///
+/// [`HeapError::AlreadyInitialized`] if the thread already has a heap.
 pub fn configure_thread(config: Config) -> Result<(), HeapError> {
 	with_slot(|slot| {
 		if slot.heap.get().is_some() {
@@ -115,6 +128,17 @@ pub fn configure_thread(config: Config) -> Result<(), HeapError> {
 	})
 }
 
+/// Runs `f` with a root scope of the heap of the current thread, the heap is
+/// created if the thread has none yet.
+///
+/// Nothing rooted in the scope can be returned from `f`, use [`Global`] to
+/// keep objects alive between the calls. The calls can be nested.
+///
+/// # Errors
+///
+/// If the heap can't be created, or the thread is exiting.
+///
+/// [`Global`]: crate::Global
 pub fn try_with_scope<R>(f: impl for<'s> FnOnce(&mut Scope<'s>) -> R) -> Result<R, HeapError> {
 	let heap = with_slot(thread_heap)?;
 	let heap = unsafe { heap.as_ref() };
@@ -123,6 +147,11 @@ pub fn try_with_scope<R>(f: impl for<'s> FnOnce(&mut Scope<'s>) -> R) -> Result<
 	Ok(f(&mut scope))
 }
 
+/// Same as [`try_with_scope`], but panics on error.
+///
+/// # Panics
+///
+/// If the heap can't be created, or the thread is exiting.
 pub fn with_scope<R>(f: impl for<'s> FnOnce(&mut Scope<'s>) -> R) -> R {
 	match try_with_scope(f) {
 		Ok(r) => r,
@@ -134,20 +163,42 @@ pub(crate) fn current_heap() -> Option<NonNull<HeapInner>> {
 	SLOT.try_with(|slot| slot.heap.get()).ok().flatten()
 }
 
+/// Runs a full garbage collection on the heap of the current thread.
+///
+/// Does nothing if the thread has no heap, or if the collection is already
+/// in progress.
 pub fn collect() {
 	if let Some(heap) = current_heap() {
 		unsafe { heap.as_ref() }.collect();
 	}
 }
 
+/// Statistics of the heap of the current thread, `None` if the thread has no
+/// heap.
 pub fn stats() -> Option<Stats> {
 	current_heap().map(|heap| unsafe { heap.as_ref() }.stats())
 }
 
+/// Do not destroy the lazily created heap of the current thread on thread
+/// exit.
+///
+/// The heap memory is leaked, and the drop glue of the remaining objects is
+/// not run, which makes the exit of a short-lived process faster.
 pub fn leak_on_exit() {
 	let _ = SLOT.try_with(|slot| slot.leak.set(true));
 }
 
+/// Destroys the lazily created heap of the current thread, running the drop
+/// glue of all the remaining objects.
+///
+/// Does nothing if the thread has no heap. The next use creates a new heap,
+/// [`Global`](crate::Global)s of the destroyed heap will panic on access.
+///
+/// # Errors
+///
+/// - [`HeapError::OwnedByHandle`] if the heap is owned by a
+///   [`Heap`](crate::Heap) handle
+/// - [`HeapError::InScope`] if a scope of the heap is active
 pub fn teardown_thread() -> Result<(), HeapError> {
 	with_slot(|slot| {
 		let Some(heap) = slot.heap.get() else {
@@ -178,11 +229,25 @@ pub mod interop {
 	use super::SLOT;
 	use crate::heap::HeapInner;
 
+	/// Heap detached from its thread by [`exit_thread`].
 	pub struct ThreadHeapState {
 		heap: NonNull<HeapInner>,
 		leak: bool,
 	}
 
+	/// Detaches the heap from the current thread.
+	///
+	/// Returns null if the thread has no heap.
+	///
+	/// # Panics
+	///
+	/// If the heap is owned by a [`Heap`](crate::Heap) handle, or is in use
+	/// by an active scope.
+	///
+	/// # Safety
+	///
+	/// Nothing that belongs to the heap may be used until the returned state
+	/// is passed to [`reenter_thread`].
 	pub unsafe fn exit_thread() -> *mut ThreadHeapState {
 		SLOT.with(|slot| {
 			let Some(heap) = slot.heap.get() else {
@@ -205,6 +270,17 @@ pub mod interop {
 		})
 	}
 
+	/// Attaches the heap, which was detached by [`exit_thread`], to the
+	/// current thread. Null is ignored.
+	///
+	/// # Panics
+	///
+	/// If the current thread already has a heap.
+	///
+	/// # Safety
+	///
+	/// `state` should be either null, or a pointer returned by
+	/// [`exit_thread`], which was not passed to this function before.
 	pub unsafe fn reenter_thread(state: *mut ThreadHeapState) {
 		if state.is_null() {
 			return;

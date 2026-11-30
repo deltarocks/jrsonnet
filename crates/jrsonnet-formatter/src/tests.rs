@@ -21,6 +21,7 @@ fn reformat(input: &str) -> String {
 			max_width: 100,
 			use_tabs: false,
 			new_line_text: "\n",
+			output_capacity: 0,
 		},
 	)
 }

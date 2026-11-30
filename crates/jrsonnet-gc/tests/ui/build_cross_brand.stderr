@@ -1,0 +1,32 @@
+error: lifetime may not live long enough
+  --> tests/ui/build_cross_brand.rs:11:21
+   |
+ 9 |             let leaked = outer.value(Num(2));
+   |                 ------ lifetime `'2` appears in the type of `leaked`
+10 |             with_scope(|inner| {
+11 |                 inner.build(|_| leaked);
+   |                              -  ^^^^^^ returning this value requires that `'1` must outlive `'2`
+   |                              |
+   |                              has type `&jrsonnet_gc::Builder<'1, '_>`
+   |
+   = note: requirement occurs because of the type `Fresh<'_, Num>`, which makes the generic argument `'_` invariant
+   = note: the struct `Fresh<'w, T>` is invariant over the parameter `'w`
+   = help: see <https://doc.rust-lang.org/nomicon/subtyping.html> for more information about variance
+
+error: lifetime may not live long enough
+  --> tests/ui/build_cross_brand.rs:11:21
+   |
+ 8 |         s.build(|outer| {
+   |                  ----- has type `&jrsonnet_gc::Builder<'1, '_>`
+...
+11 |                 inner.build(|_| leaked);
+   |                                 ^^^^^^ returning this value requires that `'1` must outlive `'static`
+
+error: lifetime may not live long enough
+  --> tests/ui/build_cross_brand.rs:11:21
+   |
+ 7 |     with_scope(|s| {
+   |                 - has type `&mut jrsonnet_gc::Scope<'1>`
+...
+11 |                 inner.build(|_| leaked);
+   |                                 ^^^^^^ returning this value requires that `'1` must outlive `'static`

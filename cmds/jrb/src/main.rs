@@ -123,7 +123,11 @@ fn do_install(
 fn main() {
 	tracing_subscriber::fmt().init();
 
-	rustls::crypto::ring::default_provider()
+	#[cfg(feature = "aws-lc-rs")]
+	let provider = rustls::crypto::aws_lc_rs::default_provider();
+	#[cfg(not(feature = "aws-lc-rs"))]
+	let provider = rustls_rustcrypto::provider();
+	provider
 		.install_default()
 		.expect("install rustls crypto provider");
 

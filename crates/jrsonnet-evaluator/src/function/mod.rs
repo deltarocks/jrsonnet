@@ -16,7 +16,7 @@ use crate::{
 	ensure_sufficient_stack,
 	error::Error,
 	evaluate::{destructure::destruct, evaluate, evaluate_trivial, expr_thunk},
-	lir::{Code, ExprId, HeapLir, Lir},
+	lir::{Code, ExprId, HeapLir, Lir, LirExt as _},
 	val::HeapVal,
 };
 
@@ -101,13 +101,13 @@ impl FuncDesc {
 		prepared: &PreparedCall,
 	) -> Context<'s> {
 		let func = self.func.get();
-		let params = func.get().params.as_slice();
+		let params = func.project(|f| f.params.as_slice());
 		self.body_captures.root(s).enter(s, |s, fill, ctx| {
 			// Place each provided arg-thunk into its destructured slots.
 			for (param_idx, thunk) in unnamed.iter().enumerate() {
 				destruct(
 					s,
-					func.project(&params[param_idx].destruct),
+					params.project(|p| &p[param_idx].destruct),
 					fill,
 					thunk.clone(),
 					ctx,
@@ -116,7 +116,7 @@ impl FuncDesc {
 			for &(param_idx, arg_idx) in prepared.named() {
 				destruct(
 					s,
-					func.project(&params[param_idx].destruct),
+					params.project(|p| &p[param_idx].destruct),
 					fill,
 					named[arg_idx].clone(),
 					ctx,
@@ -124,11 +124,11 @@ impl FuncDesc {
 			}
 
 			for &param_idx in prepared.defaults() {
-				let param = &params[param_idx];
+				let param = params.project(|p| &p[param_idx]);
 				let (shape, expr) = param.default.as_ref().expect("default exists");
 				let env = ctx.enter_using(s, shape);
 				let thunk = expr_thunk(s, env, func, *expr);
-				destruct(s, func.project(&param.destruct), fill, thunk, ctx);
+				destruct(s, param.project(|p| &p.destruct), fill, thunk, ctx);
 			}
 		})
 	}
@@ -375,7 +375,7 @@ impl<'s> LocalFunc<'s> {
 
 		Some(Folder {
 			func: desc,
-			value_destruct: func.project(&func.get().params[value_idx].destruct),
+			value_destruct: func.project(|f| &f.params[value_idx].destruct),
 			expr: func.expr(*expr_side),
 		})
 	}

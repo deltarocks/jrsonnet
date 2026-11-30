@@ -1,7 +1,7 @@
 {
   description = "Jrsonnet";
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/release-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/release-26.11";
     fenix = {
       url = "github:CertainLach/fenix/fix/libatomic";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -166,6 +166,7 @@
               "cargo"
               "clippy"
               "rustc"
+              "rust-src"
               "rustfmt"
             ])
             pkgs.fenix.targets.wasm32-unknown-unknown.stable.rust-std
@@ -388,6 +389,8 @@
                 hyperfine
                 graphviz
                 vega-lite
+
+                git
               ]
               ++ optionals (!stdenv.isDarwin) [
                 valgrind

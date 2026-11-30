@@ -20,7 +20,7 @@ pub struct HeapObjValue(Member<ObjInner>);
 #[derive(Trace)]
 #[gc(drop = deferred)]
 pub struct ObjInner {
-	pub fields: GcMap<HeapIStr, Member<Field>>,
+	pub fields: GcCellMap<HeapIStr, Member<Field>>,
 }
 
 #[derive(Trace)]

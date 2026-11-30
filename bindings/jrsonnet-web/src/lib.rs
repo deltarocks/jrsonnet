@@ -421,9 +421,11 @@ impl WasmObjValue {
 	}
 }
 
+#[derive(Clone)]
 struct JsHandler {
 	func: js_sys::Function,
 }
+jrsonnet_gc::unsafe_leaf!(JsHandler);
 
 #[wasm_bindgen(inline_js = r"
 export function js_invoke_val_callback(cb, args) {

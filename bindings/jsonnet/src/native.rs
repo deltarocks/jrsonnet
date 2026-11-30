@@ -28,10 +28,12 @@ type JsonnetNativeCallback = unsafe extern "C" fn(
 	success: *mut c_int,
 ) -> *mut Val;
 
+#[derive(Clone)]
 struct JsonnetNativeCallbackHandler {
 	ctx: *const c_void,
 	cb: JsonnetNativeCallback,
 }
+jrsonnet_gc::unsafe_leaf!(JsonnetNativeCallbackHandler);
 impl NativeCallbackHandler for JsonnetNativeCallbackHandler {
 	fn call(&self, args: &[Val]) -> Result<Val, Error> {
 		let mut n_args = args

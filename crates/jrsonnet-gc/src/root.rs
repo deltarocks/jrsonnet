@@ -16,9 +16,30 @@ use crate::{
 	message = "`{Self}` is not a gc type",
 	note = "derive it with `#[derive(Trace)]`, or `#[derive(Leaf)]` if it holds no gc pointers"
 )]
+/// Heap form of a gc type, which has a corresponding rooted form.
+///
+/// The heap form holds gc pointers as [`Member`]s, the rooted form holds them
+/// as [`Local`]s. For the types without gc pointers both forms are the same
+/// type.
+///
+/// Implemented by `#[derive(Trace)]` and `#[derive(Leaf)]`.
+///
+/// # Safety
+///
+/// `unroot` and `visit_locals` should agree with the [`Trace`]
+/// implementation: every gc pointer of the rooted form should be reported by
+/// `visit_locals`, and should be traced after `unroot`.
 pub unsafe trait Rootable: Trace + Sized {
+	/// Rooted form of this type, valid for the scope lifetime `'s`.
 	type Rooted<'s>;
+	/// Converts the rooted form to the heap form.
+	///
+	/// # Safety
+	///
+	/// The result is not rooted. It should be stored into an object reachable
+	/// by the collector before the garbage collection is able to run.
 	unsafe fn unroot(rooted: Self::Rooted<'_>) -> Self;
+	/// Calls `f` for every gc pointer held by the rooted value.
 	fn visit_locals(rooted: &Self::Rooted<'_>, f: &mut dyn FnMut(RawGc));
 }
 
@@ -27,14 +48,29 @@ pub unsafe trait Rootable: Trace + Sized {
 	note = "`#[gc(no_root)]` types don't implement `RootClone`; types containing them must be `#[gc(no_root)]` too",
 	note = "`#[derive(Leaf)]` implements `RootClone` only for `Clone` types"
 )]
+/// Heap value, which can be copied out of the gc heap.
+///
+/// Implemented by `#[derive(Trace)]`, unless the type is declared
+/// `#[gc(no_root)]`, and by `#[derive(Leaf)]` for the `Clone` types.
 pub trait RootClone: Rootable {
+	/// Copies the value out of the heap, rooting its gc pointers in `scope`.
 	fn root<'s>(&self, scope: &Scope<'s>) -> Self::Rooted<'s>;
+	/// Copies the heap form of the value, without rooting it.
+	///
+	/// # Safety
+	///
+	/// Same as [`Rootable::unroot`].
 	#[must_use]
 	unsafe fn copy_unrooted(&self) -> Self;
 }
 
+/// Rooted form of the heap type `T`, see [`Rootable`].
 pub type Rooted<'s, T> = <T as Rootable>::Rooted<'s>;
 
+/// Shortens the scope lifetime of a rooted value.
+///
+/// The compiler can't do that on its own for the [`Rooted`] projection, even
+/// though the rooted values are always safe to use for a shorter lifetime.
 pub fn shrink<'a, 'b: 'a, T: Rootable>(rooted: Rooted<'b, T>) -> Rooted<'a, T> {
 	unsafe { relifetime::<Rooted<'b, T>, Rooted<'a, T>>(rooted) }
 }

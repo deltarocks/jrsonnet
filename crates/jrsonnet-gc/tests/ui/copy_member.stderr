@@ -1,0 +1,125 @@
+error[E0277]: the trait bound `Member<u32>: Copy` is not satisfied
+ --> tests/ui/copy_member.rs:3:10
+  |
+3 | #[derive(Trace)]
+  |          ^^^^^ the trait `Copy` is not implemented for `Member<u32>`
+  |
+  = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Member<u32>: Copy` is not satisfied
+ --> tests/ui/copy_member.rs:3:10
+  |
+3 | #[derive(Trace)]
+  |          ^^^^^ the trait `Copy` is not implemented for `Member<u32>`
+  |
+help: the trait `Trace` is conditionally implemented for `Holder`
+ --> tests/ui/copy_member.rs:3:10
+  |
+3 | #[derive(Trace)]
+  |          ^^^^^ unsatisfied requirement introduced here: `Member<u32>: Copy`
+note: required for `Holder` to implement `Trace`
+ --> tests/ui/copy_member.rs:4:8
+  |
+3 | #[derive(Trace)]
+  |          ----- type parameter would need to implement `Trace`
+4 | struct Holder {
+  |        ^^^^^^
+note: required by a bound in `Rootable`
+ --> src/root.rs
+  |
+  | pub unsafe trait Rootable: Trace + Sized {
+  |                            ^^^^^ required by this bound in `Rootable`
+  = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Member<u32>: Copy` is not satisfied
+ --> tests/ui/copy_member.rs:4:8
+  |
+4 | struct Holder {
+  |        ^^^^^^ the trait `Copy` is not implemented for `Member<u32>`
+  |
+help: the trait `Trace` is conditionally implemented for `Holder`
+ --> tests/ui/copy_member.rs:3:10
+  |
+3 | #[derive(Trace)]
+  |          ^^^^^ unsatisfied requirement introduced here: `Member<u32>: Copy`
+note: required for `Holder` to implement `Trace`
+ --> tests/ui/copy_member.rs:4:8
+  |
+3 | #[derive(Trace)]
+  |          ----- type parameter would need to implement `Trace`
+4 | struct Holder {
+  |        ^^^^^^
+note: required by a bound in `Rootable`
+ --> src/root.rs
+  |
+  | pub unsafe trait Rootable: Trace + Sized {
+  |                            ^^^^^ required by this bound in `Rootable`
+  = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Member<u32>: Copy` is not satisfied
+ --> tests/ui/copy_member.rs:4:8
+  |
+4 | struct Holder {
+  |        ^^^^^^ the trait `Copy` is not implemented for `Member<u32>`
+  |
+help: the trait `Rootable` is not implemented for `Holder`
+      but trait `Rootable` is implemented for it
+ --> tests/ui/copy_member.rs:3:10
+  |
+3 | #[derive(Trace)]
+  |          ^^^^^
+note: required for `Holder` to implement `Trace`
+ --> tests/ui/copy_member.rs:4:8
+  |
+3 | #[derive(Trace)]
+  |          ----- type parameter would need to implement `Trace`
+4 | struct Holder {
+  |        ^^^^^^
+  = note: required for `Holder` to implement `Rootable`
+note: required by a bound in `RootClone`
+ --> src/root.rs
+  |
+  | pub trait RootClone: Rootable {
+  |                      ^^^^^^^^ required by this bound in `RootClone`
+  = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Member<u32>: Copy` is not satisfied
+ --> tests/ui/copy_member.rs:4:8
+  |
+4 | struct Holder {
+  |        ^^^^^^ the trait `Copy` is not implemented for `Member<u32>`
+  |
+  = help: the following other types implement trait `Rootable`:
+            ()
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+            (A, B, C, D, E, F, G, H)
+          and $N others
+note: required for `Holder` to implement `Trace`
+ --> tests/ui/copy_member.rs:4:8
+  |
+3 | #[derive(Trace)]
+  |          ----- type parameter would need to implement `Trace`
+4 | struct Holder {
+  |        ^^^^^^
+  = note: required for `<Holder as IntoHeap<'__s>>::Heap` to implement `Rootable`
+note: required by a bound in `jrsonnet_gc::IntoHeap::Heap`
+ --> src/scope.rs
+  |
+  | pub trait IntoHeap<'r>: Sized {
+  |     /// Heap form of this value.
+  |     type Heap: Rootable;
+  |                ^^^^^^^^ required by this bound in `IntoHeap::Heap`
+
+error[E0277]: the trait bound `Member<u32>: Clone` is not satisfied
+ --> tests/ui/copy_member.rs:6:2
+  |
+3 | #[derive(Trace)]
+  |          ----- required by a bound introduced by this call
+...
+6 |     member: Member<u32>,
+  |     ^^^^^^ the trait `Clone` is not implemented for `Member<u32>`

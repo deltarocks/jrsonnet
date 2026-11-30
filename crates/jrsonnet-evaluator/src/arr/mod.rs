@@ -5,9 +5,9 @@ use std::{
 	ops::{Bound, RangeBounds},
 };
 
-use jrsonnet_gc::{DynCoerce, IntoHeap, Local, Member, Scope, Trace, scope};
+use jrsonnet_gc::{DynCoerce, GcCellVec, IntoHeap, Local, Member, Scope, Trace, fresh, scope};
 
-use crate::{Context, LocalVal, Result, Thunk, function::NativeFn, typed::IntoUntyped};
+use crate::{Context, HeapVal, LocalVal, Result, Thunk, function::NativeFn, typed::IntoUntyped};
 
 mod spec;
 pub use spec::{ArrayLike, *};
@@ -52,6 +52,13 @@ impl<'s> LocalArr<'s> {
 			return Self::empty(s);
 		}
 		Self::new(s, EagerArrayRooted(values))
+	}
+
+	pub fn eager_from_cell_vec(s: &mut Scope<'s>, values: Local<'s, GcCellVec<HeapVal>>) -> Self {
+		if values.is_empty() {
+			return Self::empty(s);
+		}
+		Self(s.build_dyn::<dyn ArrayLike, _>(|b| fresh!(b, EagerArray(b.take(&values)))))
 	}
 
 	pub fn lazy(s: &mut Scope<'s>, values: Vec<Thunk<'s>>) -> Self {

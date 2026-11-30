@@ -40,13 +40,14 @@ pub use evaluate::ensure_sufficient_stack;
 use function::CallLocation;
 pub use import::*;
 pub use integrations::serde::{SerializeVal, ValSeed};
-use jrsonnet_gc::{GcVec, Global, IBytes, IStr, Local, RootClone as _, Scope, scope, with_scope};
+use jrsonnet_gc::{GcSlice, Global, IBytes, IStr, Local, RootClone as _, Scope, scope, with_scope};
 use jrsonnet_ir::Expr;
 pub use jrsonnet_ir::{
 	NumValue, Source, SourceDefaultIgnoreJpath, SourcePath, SourceSpan, SourceUrl, SourceVirtual,
 };
 #[doc(hidden)]
 pub use jrsonnet_macros;
+pub use jrsonnet_macros::Thunk;
 pub use obj::*;
 pub use owned::{Arr, Func, MemberBuilder, Obj, ObjBuilder, Val, apply_tla};
 pub use rustc_hash;
@@ -367,7 +368,7 @@ impl State {
 				debug_assert!(report.root_shape.captures.is_empty());
 				let ctx = Context::root(c, thunks);
 				let code = c.alloc(report.code);
-				evaluate::evaluate(c, ctx, Lir::root(code))
+				evaluate::evaluate(c, ctx, Lir::new(code).project(Code::root))
 			};
 			c.escape::<Result<HeapVal, Error>>(r)
 		};
@@ -475,7 +476,7 @@ impl ContextInitializer for InitialUnderscore {
 
 pub struct PreparedSnippet {
 	code: Global<Code>,
-	externals: Global<GcVec<HeapThunk>>,
+	externals: Global<GcSlice<HeapThunk>>,
 }
 
 /// Raw methods evaluate passed values but don't perform TLA execution
@@ -514,7 +515,7 @@ impl State {
 		context_initializer: &dyn ContextInitializer,
 	) -> Result<PreparedSnippet> {
 		let (lir, thunks) = self.prepare_parts(s, name.into(), code.into(), context_initializer)?;
-		let externals = s.alloc_as::<GcVec<HeapThunk>>(thunks);
+		let externals = s.alloc_as::<GcSlice<HeapThunk>>(thunks);
 		Ok(PreparedSnippet {
 			code: Global::new(s, lir),
 			externals: Global::new(s, externals),
@@ -544,7 +545,7 @@ impl State {
 		let thunks = prepared.externals.get(s).root(s);
 		let ctx = Context::root(s, thunks);
 		let code = prepared.code.root(s);
-		evaluate::evaluate(s, ctx, Lir::root(code))
+		evaluate::evaluate(s, ctx, Lir::new(code).project(Code::root))
 	}
 	/// Parses and evaluates the given snippet with custom context modifier
 	pub fn evaluate_snippet_with_in<'s>(
@@ -556,7 +557,7 @@ impl State {
 	) -> Result<LocalVal<'s>> {
 		let (lir, thunks) = self.prepare_parts(s, name.into(), code.into(), context_initializer)?;
 		let ctx = Context::root(s, thunks);
-		evaluate::evaluate(s, ctx, Lir::root(lir))
+		evaluate::evaluate(s, ctx, Lir::new(lir).project(Code::root))
 	}
 	/// Parses and evaluates the given snippet
 	pub fn evaluate_snippet_in<'s>(

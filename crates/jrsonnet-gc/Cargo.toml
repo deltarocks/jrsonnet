@@ -16,6 +16,7 @@ workspace = true
 mmtk = ["dep:mmtk"]
 gc-stress = []
 gc-move-stress = ["gc-stress"]
+num-bigint = ["dep:num-bigint"]
 
 [dependencies]
 jrsonnet-gc-derive.workspace = true
@@ -23,6 +24,7 @@ hashbrown.workspace = true
 allocator-api2.workspace = true
 rustc-hash.workspace = true
 mmtk = { workspace = true, optional = true, features = ["object_pinning"] }
+num-bigint = { workspace = true, optional = true }
 
 [dev-dependencies]
 mimalloc.workspace = true

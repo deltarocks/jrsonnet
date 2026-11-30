@@ -1,6 +1,6 @@
 use std::{fmt, ops::ControlFlow};
 
-use jrsonnet_gc::{IStr, Leaf, Local, OptMember, Scope, Trace};
+use jrsonnet_gc::{GcSlice, IStr, Leaf, Local, OptMember, Scope, Trace};
 use jrsonnet_ir::SourceSpan;
 
 use super::{
@@ -57,10 +57,10 @@ impl ObjShape {
 }
 
 #[derive(Trace)]
-#[gc(drop = deferred, no_root)]
+#[gc(no_root)]
 pub struct StaticShapeOopObject {
 	shape: HeapLir<ObjShape>,
-	bindings: Box<[HeapMaybeUnbound]>,
+	bindings: GcSlice<HeapMaybeUnbound>,
 	assertion: OptMember<dyn ObjectAssertion>,
 }
 
@@ -86,7 +86,7 @@ impl StaticShapeOopObject {
 		);
 		StaticShapeOopObjectRooted {
 			shape,
-			bindings: bindings.into_boxed_slice(),
+			bindings,
 			assertion,
 		}
 	}

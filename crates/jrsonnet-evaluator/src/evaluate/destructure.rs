@@ -5,6 +5,8 @@ use std::{
 
 use jrsonnet_gc::{Local, RootClone as _, Scope, Trace};
 
+#[cfg(feature = "exp-destruct")]
+use crate::lir::project_variant;
 use crate::{
 	Context, LocalVal, LocalsFrame, PackedContext, Result, SupThis, Thunk,
 	analyze::{ClosureShape, LBind, LDestruct, LDestructField, LDestructRest, LocalSlot},
@@ -36,61 +38,62 @@ fn destruct_array<'s>(
 ) {
 	let min_len = start.len() + end.len();
 	let has_rest = rest.is_some();
-	let full = Thunk::memoized(
-		s,
-		(value, min_len, has_rest),
-		|s, (value, min_len, has_rest)| {
-			let v = value.evaluate(s)?;
-			let LocalVal::Arr(arr) = v else {
-				bail!("expected array");
-			};
-			if !has_rest {
-				if arr.len() != min_len {
-					bail!("expected {} elements, got {}", min_len, arr.len32())
-				}
-			} else if arr.len() < min_len {
-				bail!(
-					"expected at least {} elements, but array was only {}",
-					min_len,
-					arr.len32()
-				)
+	let full = Thunk!(s, move |s| {
+		let v = value.evaluate(s)?;
+		let LocalVal::Arr(arr) = v else {
+			bail!("expected array");
+		};
+		if !has_rest {
+			if arr.len() != min_len {
+				bail!("expected {} elements, got {}", min_len, arr.len32())
 			}
-			Ok(LocalVal::Arr(arr))
-		},
-	);
+		} else if arr.len() < min_len {
+			bail!(
+				"expected at least {} elements, but array was only {}",
+				min_len,
+				arr.len32()
+			)
+		}
+		Ok(LocalVal::Arr(arr))
+	});
 
-	for (i, d) in start.get().iter().enumerate() {
-		let thunk = Thunk::memoized(s, (full.clone(), i), |s, (full, i)| {
-			let full = full_arr(s, &full)?;
-			Ok(full.get(s, i)?.expect("length is checked"))
-		});
-		destruct(s, start.project(d), fill, thunk, ctx);
+	for (i, d) in start.iter().enumerate() {
+		let thunk = {
+			let full = full.clone();
+			Thunk!(s, move |s| {
+				let full = full_arr(s, &full)?;
+				Ok(full.get(s, i)?.expect("length is checked"))
+			})
+		};
+		destruct(s, d, fill, thunk, ctx);
 	}
 
 	let start_len = start.len();
 	let end_len = end.len();
 
 	if let Some(LDestructRest::Keep(slot)) = rest {
-		let thunk = Thunk::memoized(
-			s,
-			(full.clone(), start_len, end_len),
-			|s, (full, start_len, end_len)| {
+		let thunk = {
+			let full = full.clone();
+			Thunk!(s, move |s| {
 				let full = full_arr(s, &full)?;
 				let to = full.len() - end_len;
 				Ok(LocalVal::Arr(full.slice(s, start_len..to)))
-			},
-		);
+			})
+		};
 		fill.set(*slot, thunk);
 	}
 
-	for (i, d) in end.get().iter().enumerate() {
-		let thunk = Thunk::memoized(s, (full.clone(), end_len, i), |s, (full, end_len, i)| {
-			let full = full_arr(s, &full)?;
-			Ok(full
-				.get(s, full.len() - end_len + i)?
-				.expect("length is checked"))
-		});
-		destruct(s, end.project(d), fill, thunk, ctx);
+	for (i, d) in end.iter().enumerate() {
+		let thunk = {
+			let full = full.clone();
+			Thunk!(s, move |s| {
+				let full = full_arr(s, &full)?;
+				Ok(full
+					.get(s, full.len() - end_len + i)?
+					.expect("length is checked"))
+			})
+		};
+		destruct(s, d, fill, thunk, ctx);
 	}
 }
 
@@ -122,55 +125,50 @@ fn destruct_object<'s>(
 		.map(|f| (f.name.clone(), f.default.is_some()))
 		.collect();
 	let has_rest = rest.is_some();
-	let full = Thunk::memoized(
-		s,
-		(value, field_names, has_rest),
-		|s, (value, field_names, has_rest)| {
-			let v = value.evaluate(s)?;
-			let LocalVal::Obj(obj) = v else {
-				bail!("expected object");
-			};
-			for (field, has_default) in &field_names {
-				if !has_default && !obj.has_field_ex(s, field.clone(), true) {
-					bail!("missing field: {field}");
-				}
+	let full = Thunk!(s, move |s| {
+		let v = value.evaluate(s)?;
+		let LocalVal::Obj(obj) = v else {
+			bail!("expected object");
+		};
+		for (field, has_default) in &field_names {
+			if !has_default && !obj.has_field_ex(s, field.clone(), true) {
+				bail!("missing field: {field}");
 			}
-			if !has_rest {
-				let len = obj.len32(s);
-				if len as usize > field_names.len() {
-					bail!("too many fields, and rest not found");
-				}
+		}
+		if !has_rest {
+			let len = obj.len32(s);
+			if len as usize > field_names.len() {
+				bail!("too many fields, and rest not found");
 			}
-			Ok(LocalVal::Obj(obj))
-		},
-	);
+		}
+		Ok(LocalVal::Obj(obj))
+	});
 
 	if let Some(LDestructRest::Keep(slot)) = rest {
-		let thunk = Thunk::memoized(
-			s,
-			(full.clone(), captured_fields),
-			|s, (full, captured_fields)| {
+		let thunk = {
+			let full = full.clone();
+			Thunk!(s, move |s| {
 				let full = full_obj(s, &full)?;
 				let mut out = LocalObjBuilder::new();
 				let core = full.as_standalone(s);
 				out.extend_with_core(s, core);
 				out.with_fields_omitted(s, captured_fields);
 				Ok(LocalVal::Obj(out.build(s)))
-			},
-		);
+			})
+		};
 		fill.set(*slot, thunk);
 	}
 
-	for field in fields.get() {
+	for field in fields.iter() {
 		let default_thunk: Option<Thunk<'s>> = field.default.as_ref().map(|(shape, expr)| {
 			let env = ctx.enter_using(s, shape);
 			expr_thunk(s, env, fields, *expr)
 		});
 
-		let value_thunk = Thunk::memoized(
-			s,
-			(full.clone(), field.name.clone(), default_thunk),
-			|s, (full, field_name, default_thunk)| {
+		let value_thunk = {
+			let full = full.clone();
+			let field_name = field.name.clone();
+			Thunk!(s, move |s| {
 				let obj = full_obj(s, &full)?;
 				obj.get(s, field_name)?.map_or_else(
 					|| {
@@ -181,11 +179,11 @@ fn destruct_object<'s>(
 					},
 					Ok,
 				)
-			},
-		);
+			})
+		};
 
-		if let Some(into) = &field.into {
-			destruct(s, fields.project(into), fill, value_thunk, ctx);
+		if let Some(into) = field.try_project(|f| f.into.as_ref()) {
+			destruct(s, into, fill, value_thunk, ctx);
 		} else {
 			unreachable!("analyzer lowers object-destruct shorthands into `into`");
 		}
@@ -206,22 +204,22 @@ pub fn destruct<'s>(
 		#[cfg(feature = "exp-destruct")]
 		LDestruct::Skip => {}
 		#[cfg(feature = "exp-destruct")]
-		LDestruct::Array { start, rest, end } => {
+		LDestruct::Array { rest, .. } => {
 			destruct_array(
 				s,
-				d.project(start.as_slice()),
+				project_variant!(d, LDestruct::Array { start, .. } => start.as_slice()),
 				rest.as_ref(),
-				d.project(end.as_slice()),
+				project_variant!(d, LDestruct::Array { end, .. } => end.as_slice()),
 				fill,
 				value,
 				a_ctx,
 			);
 		}
 		#[cfg(feature = "exp-destruct")]
-		LDestruct::Object { fields, rest } => {
+		LDestruct::Object { rest, .. } => {
 			destruct_object(
 				s,
-				d.project(fields.as_slice()),
+				project_variant!(d, LDestruct::Object { fields, .. } => fields.as_slice()),
 				rest.as_ref(),
 				fill,
 				value,
@@ -237,10 +235,10 @@ pub fn fill_letrec_binds<'s>(
 	ctx: Context<'s>,
 	binds: Lir<'s, [LBind]>,
 ) {
-	for bind in binds.get() {
+	for bind in binds.iter() {
 		let env = ctx.enter_using(s, &bind.value_shape);
 		let thunk = expr_thunk(s, env, binds, bind.value);
-		destruct(s, binds.project(&bind.destruct), fill, thunk, ctx);
+		destruct(s, bind.project(|b| &b.destruct), fill, thunk, ctx);
 	}
 }
 

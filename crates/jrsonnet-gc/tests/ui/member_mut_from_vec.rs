@@ -3,7 +3,7 @@ use jrsonnet_gc::*;
 #[derive(Trace)]
 #[gc(drop = send)]
 struct Holder {
-	items: GcVec<Member<u32>>,
+	items: GcCellVec<Member<u32>>,
 }
 
 fn main() {

@@ -6,12 +6,13 @@ use std::{
 	path::{Component, Path, PathBuf},
 };
 
+use jrsonnet_gc::Leaf;
 use jrsonnet_ir::{CodeLocation, SourceSpan};
 
 use crate::{Error, ResolvePathOwned, analyze::DiagLevel, error::ErrorKind};
 
 /// The way paths should be displayed
-#[derive(Clone)]
+#[derive(Clone, Leaf)]
 pub enum PathResolver {
 	/// Only filename
 	FileName,

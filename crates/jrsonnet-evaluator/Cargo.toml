@@ -39,7 +39,7 @@ exp-object-iteration = [
   "jrsonnet-ir-parser/exp-object-iteration",
 ]
 # Bigint type
-exp-bigint = ["jrsonnet-types/exp-bigint"]
+exp-bigint = ["jrsonnet-types/exp-bigint", "jrsonnet-gc/num-bigint"]
 # obj?.field, obj?.['field']
 exp-null-coaelse = ["jrsonnet-ir-parser/exp-null-coaelse"]
 # MMTk garbage collector backend (linux/macos only)
@@ -72,7 +72,7 @@ hi-doc = { workspace = true, optional = true }
 # Bigint
 num-bigint = { workspace = true, features = ["serde"] }
 
-stacker.workspace = true
+jrsonnet-stacker.workspace = true
 educe = { workspace = true, features = [
   "Clone",
   "Debug",

@@ -208,19 +208,28 @@ impl Visitor<'_> {
 /// Interned string
 ///
 /// Provides O(1) comparsions and hashing, cheap copy, and cheap conversion to [`IBytes`]
+///
+/// Strings are interned in the pool of the current thread heap. The handle is
+/// reference counted, and keeps the string alive on its own, so it can be
+/// held outside of any scope, but it can't be sent to another thread. Inside
+/// of the gc objects, the string is stored as [`HeapIStr`].
 pub struct IStr(NonNull<StrHeader>);
 
 impl IStr {
+	/// Interned empty string.
 	#[must_use]
 	pub fn empty() -> Self {
 		"".into()
 	}
 
+	/// The string contents.
 	#[must_use]
 	pub fn as_str(&self) -> &str {
 		self
 	}
 
+	/// Converts to the interned byte array with the same contents, without
+	/// copying.
 	#[must_use]
 	pub fn cast_bytes(self) -> IBytes {
 		let ptr = self.0;
@@ -228,6 +237,7 @@ impl IStr {
 		IBytes(ptr)
 	}
 
+	/// Length of the string in bytes.
 	pub fn len32(&self) -> u32 {
 		unsafe { self.0.as_ref() }.size
 	}
@@ -298,9 +308,15 @@ impl fmt::Display for IStr {
 }
 
 /// Interned byte array
+///
+/// Shares the pool with [`IStr`]: a string and a byte array with the same
+/// contents are the same allocation. Inside of the gc objects, it is stored
+/// as [`HeapIBytes`].
 pub struct IBytes(NonNull<StrHeader>);
 
 impl IBytes {
+	/// Converts to the interned string without copying, `None` if the
+	/// contents are not valid utf-8.
 	#[must_use]
 	pub fn cast_str(self) -> Option<IStr> {
 		if StrHeader::is_utf8(self.0) {
@@ -312,6 +328,7 @@ impl IBytes {
 		}
 	}
 
+	/// The array contents.
 	#[must_use]
 	pub fn as_slice(&self) -> &[u8] {
 		self
@@ -370,11 +387,23 @@ impl fmt::Debug for IBytes {
 	}
 }
 
+/// Interns a byte array in the pool of the current thread heap, the heap is
+/// created if the thread has none yet.
+///
+/// # Panics
+///
+/// If the heap can't be created, or the thread is exiting.
 #[must_use]
 pub fn intern_bytes(bytes: &[u8]) -> IBytes {
 	IBytes(intern(bytes, false))
 }
 
+/// Interns a string in the pool of the current thread heap, the heap is
+/// created if the thread has none yet.
+///
+/// # Panics
+///
+/// If the heap can't be created, or the thread is exiting.
 #[must_use]
 pub fn intern_str(s: &str) -> IStr {
 	IStr(intern(s.as_bytes(), true))
@@ -420,7 +449,8 @@ impl From<&[u8]> for IBytes {
 crate::unsafe_leaf!(IStr, IBytes);
 
 macro_rules! heap_str {
-	($heap:ident, $owned:ident, $target:ty) => {
+	($(#[$meta:meta])* $heap:ident, $owned:ident, $target:ty) => {
+		$(#[$meta])*
 		#[repr(transparent)]
 		pub struct $heap(NonNull<StrHeader>);
 
@@ -458,6 +488,8 @@ macro_rules! heap_str {
 		}
 
 		impl $heap {
+			/// Creates an owned handle for the same interned value, with no
+			/// scope needed.
 			#[inline]
 			pub fn to_owned_handle(&self) -> $owned {
 				unsafe { StrHeader::retain(self.0) };
@@ -501,8 +533,23 @@ macro_rules! heap_str {
 	};
 }
 
-heap_str!(HeapIStr, IStr, str);
-heap_str!(HeapIBytes, IBytes, [u8]);
+heap_str!(
+	/// Heap form of [`IStr`], for storing interned strings in gc objects.
+	///
+	/// Unlike [`IStr`], it is not reference counted: the string is kept
+	/// alive by the collector, for as long as the containing object is
+	/// reachable. It has no drop glue.
+	HeapIStr,
+	IStr,
+	str
+);
+heap_str!(
+	/// Heap form of [`IBytes`], for storing interned byte arrays in gc
+	/// objects, see [`HeapIStr`].
+	HeapIBytes,
+	IBytes,
+	[u8]
+);
 
 impl hashbrown::Equivalent<HeapIStr> for IStr {
 	fn equivalent(&self, key: &HeapIStr) -> bool {

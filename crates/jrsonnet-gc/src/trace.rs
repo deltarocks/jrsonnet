@@ -18,6 +18,7 @@ use crate::{
 	member::{Member, OptMember},
 };
 
+/// Collects the gc pointers of an object during [tracing](Trace::trace).
 pub struct Visitor<'a> {
 	pub(crate) slots: &'a mut Vec<NonNull<RawGc>>,
 	pub(crate) external: usize,
@@ -25,9 +26,13 @@ pub struct Visitor<'a> {
 }
 
 impl Visitor<'_> {
+	/// Reports a gc pointer held by the traced object.
 	pub fn visit<T: ?Sized>(&mut self, member: &Member<T>) {
 		self.slots.push(member.slot());
 	}
+	/// Reports the memory, which is owned by the traced object, but is
+	/// allocated outside of the gc heap (e.g. the buffer of a `Vec`), so that
+	/// it is accounted for when deciding to run a collection.
 	pub fn external_bytes(&mut self, bytes: usize) {
 		self.external += bytes;
 	}
@@ -36,10 +41,20 @@ impl Visitor<'_> {
 	}
 }
 
+/// How the drop glue of a dead gc object is run, see [`Trace::DROP`].
+///
+/// With `#[derive(Trace)]` it is declared as `#[gc(drop = none)]` (the
+/// default), `#[gc(drop = deferred)]` or `#[gc(drop = send)]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropKind {
+	/// The type has no drop glue, which is checked at compile time. Such
+	/// objects are the cheapest for the collector.
 	None,
+	/// The drop glue is run on the thread owning the heap, after the
+	/// collection is finished.
 	Deferred,
+	/// The drop glue may be run by the collector itself, possibly on its
+	/// worker thread. Requires the contents to be [`SendDrop`].
 	Send,
 }
 
@@ -47,11 +62,32 @@ pub enum DropKind {
 	message = "`{Self}` is not a gc type",
 	note = "derive it with `#[derive(Trace)]`, or `#[derive(Leaf)]` if it holds no gc pointers"
 )]
+/// Type which can be stored in the gc heap.
+///
+/// Normally implemented with [`#[derive(Trace)]`](derive@crate::Trace) for
+/// the types holding gc pointers, and [`#[derive(Leaf)]`](derive@crate::Leaf)
+/// for the types which don't.
+///
+/// # Safety
+///
+/// - `trace` should report every gc pointer owned by the value
+/// - the associated constants should describe the type correctly
 pub unsafe trait Trace: 'static {
+	/// Whether the type may hold gc pointers. Tracing is skipped altogether
+	/// when `false`.
 	const NEEDS_TRACE: bool = true;
+	/// Whether the type contains a mutable gc container ([`GcCell`] and
+	/// alike) holding gc pointers. Such types can't be nested into another
+	/// mutable gc container.
+	///
+	/// [`GcCell`]: crate::GcCell
 	const HAS_CELLS: bool = false;
+	/// How the drop glue of the type is run.
 	const DROP: DropKind = DropKind::Deferred;
+	/// Whether the objects of this type are never moved by the collector, see
+	/// [`NonMoving`].
 	const NON_MOVING: bool = false;
+	/// Reports every gc pointer owned by the value to the visitor.
 	fn trace(&self, visitor: &mut Visitor<'_>);
 }
 
@@ -59,21 +95,85 @@ pub unsafe trait Trace: 'static {
 	message = "`{Self}` may be moved by the gc",
 	note = "declare it `#[gc(non_moving)]` to hand out pinned references"
 )]
+/// Gc type, whose objects are never moved by the collector, which allows
+/// [`Member::pinned`].
+///
+/// Declared with `#[gc(non_moving)]` for `#[derive(Trace)]`, or
+/// `#[leaf(non_moving)]` for `#[derive(Leaf)]`.
+///
+/// # Safety
+///
+/// [`Trace::NON_MOVING`] should be `true` for the type.
 pub unsafe trait NonMoving: crate::GcPointee {}
 
 #[diagnostic::on_unimplemented(
 	message = "`{Self}` may hold gc pointers, but is used where it won't be traced",
 	note = "contents of `Rc`, `Arc`, `RefCell`, `Cell` and `OnceCell`, set elements, map keys, and `#[gc(leaf)]` or `#[derive(Leaf)]` fields are not traced",
-	note = "use `GcCell`, `GcOnceCell`, `GcVec` or `GcMap` for traced containers, and `#[derive(Leaf)]` for plain data"
+	note = "use `GcCell`, `GcOnceCell`, `GcCellVec` or `GcCellMap` for traced containers, and `#[derive(Leaf)]` for plain data"
 )]
+/// Type which holds no gc pointers, so it is safe to put into the places
+/// which are not traced: `Rc`, `RefCell`, map keys, and so on.
+///
+/// # Safety
+///
+/// The type should not hold gc pointers.
 pub unsafe trait NoGc: Trace {}
+
+mod sealed {
+	pub trait Sealed {}
+	impl<T: ?Sized + super::NoGc> Sealed for T {}
+}
+
+pub trait GcFree: sealed::Sealed {}
+impl<T: ?Sized + NoGc> GcFree for T {}
+
+#[macro_export]
+macro_rules! gc_free_dyn {
+	(dyn $($tr:tt)+) => {
+		const _: () = {
+			fn __implementors_are_gc_free<T: ?Sized + $($tr)+>() {
+				fn __gc_free<U: ?Sized + $crate::GcFree>() {}
+				__gc_free::<T>();
+			}
+		};
+		unsafe impl $crate::Trace for dyn $($tr)+ {
+			const NEEDS_TRACE: bool = false;
+			fn trace(&self, _: &mut $crate::Visitor<'_>) {}
+		}
+		unsafe impl $crate::NoGc for dyn $($tr)+ {}
+	};
+}
 
 #[diagnostic::on_unimplemented(
 	message = "drop glue of `{Self}` may not run on a gc worker thread",
 	note = "declare the containing type #[gc(drop = deferred)], or make this type send-droppable"
 )]
+/// Type whose drop glue may be run on a thread different from the one owning
+/// the value, see [`DropKind::Send`].
+///
+/// # Safety
+///
+/// Dropping the value on a collector thread, at any point after it became
+/// unreachable, should be sound.
 pub unsafe trait SendDrop {}
 
+/// Declares foreign types as gc leaves: implements [`Trace`], [`NoGc`],
+/// [`Rootable`], [`RootClone`] and [`IntoHeap`] for them, the same way as
+/// [`#[derive(Leaf)]`](derive@crate::Leaf) does. The types should be `Clone`.
+///
+/// ```
+/// # struct Uuid(u128);
+/// # impl Clone for Uuid { fn clone(&self) -> Self { Self(self.0) } }
+/// jrsonnet_gc::unsafe_leaf!(Uuid);
+/// ```
+///
+/// # Safety
+///
+/// The types should not hold gc pointers.
+///
+/// [`Rootable`]: crate::Rootable
+/// [`RootClone`]: crate::RootClone
+/// [`IntoHeap`]: crate::IntoHeap
 #[macro_export]
 macro_rules! unsafe_leaf {
 	($($ty:ty),* $(,)?) => {$(
@@ -131,6 +231,7 @@ unsafe_leaf!(
 	f32,
 	f64,
 	String,
+	std::path::PathBuf,
 	Ordering,
 	Duration,
 	NonZeroU8,
@@ -146,6 +247,9 @@ unsafe_leaf!(
 	NonZeroI128,
 	NonZeroIsize,
 );
+
+#[cfg(feature = "num-bigint")]
+unsafe_leaf!(num_bigint::BigInt);
 
 macro_rules! generic_leaf {
 	($($name:ident<$param:ident $(: ?$sized:ident)?>),* $(,)?) => {$(
@@ -480,6 +584,7 @@ send_drop!(
 	f64,
 	str,
 	String,
+	std::path::PathBuf,
 	Ordering,
 	Duration,
 	NonZeroU8,
@@ -497,6 +602,8 @@ send_drop!(
 	std::hash::RandomState,
 );
 
+#[cfg(feature = "num-bigint")]
+send_drop!(num_bigint::BigInt);
 unsafe impl<H> SendDrop for std::hash::BuildHasherDefault<H> {}
 #[diagnostic::do_not_recommend]
 unsafe impl<T: ?Sized> SendDrop for &'static T {}

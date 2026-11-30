@@ -6,17 +6,13 @@ error[E0277]: `*const u8` cannot be sent between threads safely
    |
    = help: within `Handle`, the trait `std::marker::Send` is not implemented for `*const u8`
 note: required because it appears within the type `Raw`
-  --> tests/ui/send_drop_leaf_not_send.rs:4:8
+  --> tests/ui/send_drop_leaf_not_send.rs:4:12
    |
  4 | struct Raw(*const u8);
-   |        ^^^
+   |            ^^^^^^^^^ required by this field
 note: required because it appears within the type `Handle`
-  --> tests/ui/send_drop_leaf_not_send.rs:10:8
+  --> tests/ui/send_drop_leaf_not_send.rs:10:15
    |
 10 | struct Handle(Raw);
-   |        ^^^^^^
+   |               ^^^ required by this field
    = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
-help: add `#![feature(trivial_bounds)]` to the crate attributes to enable
-   |
- 1 + #![feature(trivial_bounds)]
-   |

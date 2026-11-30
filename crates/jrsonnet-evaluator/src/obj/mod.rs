@@ -8,8 +8,8 @@ use std::{
 };
 
 use jrsonnet_gc::{
-	DropKind, Equivalent, GcMap, HeapIStr, IStr, InlineSlots, Leaf, Local, Member, OptMember,
-	RawGc, RootClone, Rootable, Rooted, Scope, Trace, Visitor, scope,
+	Equivalent, GcCellMap, HeapIStr, IStr, InlineSlots, Leaf, Local, Member, OptMember, RootClone,
+	Scope, Trace, fresh, scope,
 };
 use jrsonnet_ir::SourceSpan;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -206,30 +206,11 @@ jrsonnet_gc::gc_dyn!(dyn ObjectAssertion);
 
 // Field => This
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash, Trace)]
+#[gc(leaves(CoreIdx))]
 struct CacheKey {
 	name: HeapIStr,
 	core: CoreIdx,
-}
-
-unsafe impl Trace for CacheKey {
-	const DROP: DropKind = DropKind::None;
-	fn trace(&self, visitor: &mut Visitor<'_>) {
-		self.name.trace(visitor);
-	}
-}
-
-type CacheKeyRooted<'s> = Rooted<'s, CacheKey>;
-
-unsafe impl Rootable for CacheKey {
-	type Rooted<'s> = (IStr, CoreIdx);
-	unsafe fn unroot((name, core): (IStr, CoreIdx)) -> Self {
-		Self {
-			name: unsafe { HeapIStr::unroot(name) },
-			core,
-		}
-	}
-	fn visit_locals(_: &(IStr, CoreIdx), _: &mut dyn FnMut(RawGc)) {}
 }
 
 #[derive(Hash)]
@@ -343,8 +324,8 @@ pub struct ObjHead {
 	#[gc(leaf)]
 	assertions_ran: Cell<bool>,
 	has_assertions: bool,
-	value_cache: GcMap<CacheKey, HeapCacheValue, FxBuildHasher>,
-	bound_locals: GcMap<CoreIdx, (u64, HeapContext), FxBuildHasher>,
+	value_cache: GcCellMap<CacheKey, HeapCacheValue, FxBuildHasher>,
+	bound_locals: GcCellMap<CoreIdx, (u64, HeapContext), FxBuildHasher>,
 }
 
 impl Debug for ObjHead {
@@ -362,19 +343,22 @@ fn alloc_obj<'s>(
 	cores: &[Local<'s, dyn ObjectCore>],
 	has_assertions: bool,
 ) -> LocalObj<'s> {
-	LocalObj(unsafe {
-		s.alloc_slots(
-			cores.len(),
-			|_| ObjHead {
-				asserting: Cell::new(false),
-				assertions_ran: Cell::new(!has_assertions),
-				has_assertions,
-				value_cache: GcMap::default(),
-				bound_locals: GcMap::default(),
-			},
-			|_, i| Some(<Member<dyn ObjectCore> as Rootable>::unroot(cores[i])),
-		)
-	})
+	LocalObj(s.build_slots(
+		cores.len(),
+		|b| {
+			fresh!(
+				b,
+				ObjHead {
+					asserting: b.value(Cell::new(false)),
+					assertions_ran: b.value(Cell::new(!has_assertions)),
+					has_assertions: b.value(has_assertions),
+					value_cache: b.default(),
+					bound_locals: b.default(),
+				}
+			)
+		},
+		|b, i| Some(b.unroot::<Member<dyn ObjectCore>>(cores[i])),
+	))
 }
 
 thread_local! {
@@ -1140,9 +1124,13 @@ impl<'s> LocalObj<'s> {
 		if missing {
 			// Should not default to is_asserting(), as evaluation of this field may trigger the other object
 			// assertions which would hit the same field again.
-			self.0
-				.value_cache
-				.insert((key.clone(), core), CacheValue::Pending(Cell::default()));
+			self.0.value_cache.insert(
+				CacheKeyRooted {
+					name: key.clone(),
+					core,
+				},
+				CacheValue::Pending(Cell::default()),
+			);
 		}
 		let result = {
 			scope!(let c, s, escapable);
@@ -1150,7 +1138,7 @@ impl<'s> LocalObj<'s> {
 			c.escape::<Result<Option<HeapVal>, Error>>(r)
 		};
 		self.0.value_cache.insert(
-			(key, core),
+			CacheKeyRooted { name: key, core },
 			CacheValue::Cached(result.clone().map_err(|e| s.alloc(ErrorBox(e)))),
 		);
 		result

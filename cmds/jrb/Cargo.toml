@@ -26,4 +26,8 @@ tracing-subscriber.workspace = true
 # jrsonnet-pkg wants a rustls provider.
 # ring is not ideal and not recommended by rustls authors... But is easiest to build,
 # and there should be little risk for bundling use case
-rustls = { workspace = true, features = ["ring"] }
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+
+[features]
+aws-lc-rs = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]

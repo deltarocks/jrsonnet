@@ -3,7 +3,7 @@ use std::{
 	fmt::{self, Debug},
 };
 
-use jrsonnet_gc::{GcVec, IBytes, IStr, Leaf, Member, RootClone, Scope, Trace, scope};
+use jrsonnet_gc::{GcCellVec, GcSlice, IBytes, IStr, Leaf, Member, RootClone, Scope, Trace, scope};
 
 use super::{HeapArr, LocalArr, arridx};
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
 	error::{Error, ErrorBox, ErrorKind::InfiniteRecursionDetected},
 	evaluate::evaluate,
 	function::{CallLocation, HeapPreparedFuncVal, NativeFn, PreparedFuncVal},
-	lir::{ExprId, HeapLir, Lir},
+	lir::{ExprId, HeapLir, Lir, LirExt as _},
 	val::{HeapThunk, HeapVal, ThunkValue},
 };
 
@@ -156,8 +156,8 @@ impl ArrayCheap for CharArray {
 }
 
 #[derive(Debug, Trace)]
-#[gc(drop = deferred, rooted_names(HeapVal = LocalVal))]
-pub struct EagerArray(pub Vec<HeapVal>);
+#[gc(rooted_names(HeapVal = LocalVal))]
+pub struct EagerArray(pub GcSlice<HeapVal>);
 impl ArrayLike for EagerArray {
 	fn len32(&self) -> u32 {
 		arridx(self.0.len())
@@ -181,8 +181,7 @@ impl ArrayLike for EagerArray {
 }
 
 #[derive(Debug, Trace)]
-#[gc(drop = deferred)]
-pub struct LazyArray(pub Vec<HeapThunk>);
+pub struct LazyArray(pub GcSlice<HeapThunk>);
 impl ArrayLike for LazyArray {
 	fn len32(&self) -> u32 {
 		arridx(self.0.len())
@@ -246,7 +245,7 @@ impl ThunkValue for ArrElemThunk {
 }
 
 fn cached_begin<'s>(
-	cached: &GcVec<HeapArrayThunk>,
+	cached: &GcCellVec<HeapArrayThunk>,
 	s: &Scope<'s>,
 	index: u32,
 ) -> Option<Result<Option<LocalVal<'s>>>> {
@@ -264,7 +263,7 @@ fn cached_begin<'s>(
 }
 
 fn cached_finish<'s>(
-	cached: &GcVec<HeapArrayThunk>,
+	cached: &GcCellVec<HeapArrayThunk>,
 	s: &mut Scope<'s>,
 	index: u32,
 	reset_on_error: bool,
@@ -285,7 +284,7 @@ fn cached_finish<'s>(
 }
 
 fn cached_get_lazy<'s>(
-	cached: &GcVec<HeapArrayThunk>,
+	cached: &GcCellVec<HeapArrayThunk>,
 	this: LocalArr<'s>,
 	s: &mut Scope<'s>,
 	index: u32,
@@ -306,7 +305,7 @@ fn cached_get_lazy<'s>(
 pub struct ExprArray {
 	ctx: HeapContext,
 	src: HeapLir<[ExprId]>,
-	cached: GcVec<HeapArrayThunk>,
+	cached: GcCellVec<HeapArrayThunk>,
 }
 impl Debug for ExprArray {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -530,7 +529,7 @@ impl Debug for HeapPreparedFuncVal {
 #[gc(drop = deferred, rooted_names(HeapArr = LocalArr))]
 pub struct MappedArray {
 	inner: HeapArr,
-	cached: GcVec<HeapArrayThunk>,
+	cached: GcCellVec<HeapArrayThunk>,
 	mapper: HeapArrayMapper,
 }
 impl MappedArray {
@@ -594,7 +593,7 @@ impl ArrayLike for MappedArray {
 #[derive(Trace, Debug)]
 #[gc(drop = deferred)]
 pub struct MakeArray {
-	cached: GcVec<HeapArrayThunk>,
+	cached: GcCellVec<HeapArrayThunk>,
 	mapper: HeapPreparedFuncVal,
 }
 impl MakeArray {

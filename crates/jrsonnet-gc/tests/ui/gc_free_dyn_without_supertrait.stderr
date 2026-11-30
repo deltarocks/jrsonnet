@@ -1,0 +1,21 @@
+error[E0277]: the trait bound `T: GcFree` is not satisfied
+ --> tests/ui/gc_free_dyn_without_supertrait.rs:4:1
+  |
+4 | jrsonnet_gc::gc_free_dyn!(dyn Handler);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `NoGc` is not implemented for `T`
+  |
+  = note: required for `T` to implement `GcFree`
+note: required by a bound in `__gc_free`
+ --> tests/ui/gc_free_dyn_without_supertrait.rs:4:1
+  |
+4 | jrsonnet_gc::gc_free_dyn!(dyn Handler);
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `__gc_free`
+  |
+ ::: src/trace.rs
+  |
+  |                 fn __gc_free<U: ?Sized + $crate::GcFree>() {}
+  = note: this error originates in the macro `jrsonnet_gc::gc_free_dyn` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider further restricting type parameter `T` with trait `NoGc`
+  |
+4 | jrsonnet_gc::gc_free_dyn!(dyn Handler + jrsonnet_gc::NoGc);
+  |                                       +++++++++++++++++++

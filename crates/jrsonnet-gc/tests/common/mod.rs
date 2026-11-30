@@ -15,8 +15,8 @@ use std::{
 };
 
 use jrsonnet_gc::{
-	GcCell, GcMap, GcOnceCell, GcVec, Global, Heap, HeapError, HeapIStr, IStr, Local, Member,
-	RootClone, Scope, Trace, scope,
+	GcCell, GcCellMap, GcCellVec, GcMap, GcOnceCell, GcSlice, Global, Heap, HeapError, HeapIStr,
+	HeapProj, IStr, Leaf, Local, Member, Proj, RootClone, Scope, Trace, fresh, scope,
 };
 
 #[derive(Trace)]
@@ -42,7 +42,7 @@ pub struct Node {
 pub enum StackVal {
 	Null,
 	Num(f64),
-	Str(Rc<str>),
+	Str(HeapIStr),
 	Arr(Member<Arr>),
 	Obj(Member<Obj>),
 }
@@ -50,20 +50,20 @@ pub enum StackVal {
 #[derive(Trace)]
 #[gc(drop = deferred)]
 pub struct Arr {
-	pub items: GcVec<StackVal>,
+	pub items: GcCellVec<StackVal>,
 }
 
 #[derive(Trace)]
 #[gc(drop = deferred)]
 pub struct Obj {
-	pub fields: GcVec<(String, StackVal)>,
+	pub fields: GcCellVec<(HeapIStr, StackVal)>,
 }
 
 #[derive(Trace)]
 #[gc(drop = send)]
 pub struct Env {
 	pub parent: Option<Member<Env>>,
-	pub slots: GcVec<Option<Member<Thunk>>>,
+	pub slots: GcCellVec<Option<Member<Thunk>>>,
 }
 
 #[derive(Trace)]
@@ -187,8 +187,8 @@ pub fn alloc_and_read(heap: &mut Heap) {
 		});
 		let obj = s.alloc(ObjRooted {
 			fields: vec![
-				("a".to_owned(), StackValRooted::Arr(arr)),
-				("b".to_owned(), StackValRooted::Null),
+				("a".into(), StackValRooted::Arr(arr)),
+				("b".into(), StackValRooted::Null),
 			],
 		});
 		for i in 0..1000 {
@@ -440,14 +440,13 @@ pub fn self_cycle_object(heap: &mut Heap) {
 			env.slots.push(Some(t));
 			let _ = t.value.set(StackValRooted::Obj(obj));
 			obj.fields
-				.push((format!("f{i}"), StackValRooted::Num(f64::from(i))));
+				.push((format!("f{i}").into(), StackValRooted::Num(f64::from(i))));
 		}
 		s.collect();
 		assert_eq!(env.slots.len(), 100);
 	});
-	let before = heap.stats().drops;
+	assert!(heap.stats().live_objects.is_none_or(|n| n > 0));
 	heap.collect();
-	assert!(heap.stats().drops > before);
 	assert_empty(heap);
 }
 
@@ -628,7 +627,7 @@ pub fn dyn_objects(heap: &mut Heap) {
 #[derive(Trace)]
 #[gc(drop = send)]
 pub struct Registry {
-	pub nodes: GcMap<u32, Member<Node>>,
+	pub nodes: GcCellMap<u32, Member<Node>>,
 }
 
 pub fn gc_map(heap: &mut Heap) {
@@ -666,6 +665,185 @@ pub fn gc_map(heap: &mut Heap) {
 	assert_empty(heap);
 }
 
+#[derive(Trace)]
+pub struct Frozen {
+	pub items: GcSlice<Member<Arr>>,
+	pub nums: GcSlice<u32>,
+	pub index: GcMap<u32, Member<Arr>>,
+}
+
+fn churn(s: &mut Scope<'_>, n: u32) {
+	for i in 0..n {
+		scope!(let c, s);
+		c.alloc(ArrRooted {
+			items: vec![StackValRooted::Num(f64::from(i))],
+		});
+	}
+}
+
+fn frozen_num(s: &Scope<'_>, arr: &Member<Arr>) -> f64 {
+	let items = arr.get(s).items.borrow();
+	let StackVal::Num(n) = items[0] else {
+		panic!("expected number");
+	};
+	n
+}
+
+pub fn frozen_containers(heap: &mut Heap) {
+	heap.scope(|s| {
+		let frozen = {
+			scope!(let c, s, escapable);
+			let arrs: Vec<_> = (0..300u32)
+				.map(|i| {
+					c.alloc(ArrRooted {
+						items: vec![StackValRooted::Num(f64::from(i))],
+					})
+				})
+				.collect();
+			let frozen = c.alloc(FrozenRooted {
+				index: (0u32..).zip(arrs.iter().copied()).collect(),
+				items: arrs,
+				nums: (0..300).collect(),
+			});
+			c.escape::<Member<Frozen>>(frozen)
+		};
+		let empty = s.alloc(FrozenRooted {
+			items: vec![],
+			nums: vec![],
+			index: std::collections::HashMap::new(),
+		});
+		churn(s, 2000);
+		s.collect();
+		churn(s, 2000);
+		assert!(frozen.nums.iter().copied().eq(0..300));
+		assert_eq!(frozen.items.len(), 300);
+		for (i, arr) in (0u32..).zip(frozen.items.iter()) {
+			assert_eq!(frozen_num(s, arr), f64::from(i));
+		}
+		assert_eq!(frozen.index.len(), 300);
+		for i in 0..300u32 {
+			let arr = frozen.index.get_ref(&i).expect("present");
+			assert_eq!(frozen_num(s, arr), f64::from(i));
+		}
+		assert!(!frozen.index.contains_key(&300));
+		assert!(empty.items.is_empty() && empty.nums.is_empty() && empty.index.is_empty());
+	});
+	heap.collect();
+	assert_empty(heap);
+}
+
+#[derive(Trace)]
+pub struct Taken {
+	pub items: GcSlice<Member<Arr>>,
+}
+
+pub fn take_slice(heap: &mut Heap) {
+	heap.scope(|s| {
+		let taken = {
+			scope!(let c, s, escapable);
+			let vec = c.alloc_as::<GcCellVec<Member<Arr>>>(Vec::new());
+			for i in 0..300u32 {
+				scope!(let d, c);
+				let arr = d.alloc(ArrRooted {
+					items: vec![StackValRooted::Num(f64::from(i))],
+				});
+				vec.push(arr);
+			}
+			let taken = c.build(|b| {
+				fresh!(
+					b,
+					Taken {
+						items: b.take(&vec)
+					}
+				)
+			});
+			assert!(vec.is_empty());
+			c.escape::<Member<Taken>>(taken)
+		};
+		churn(s, 2000);
+		s.collect();
+		churn(s, 2000);
+		assert_eq!(taken.items.len(), 300);
+		for (i, arr) in (0u32..).zip(taken.items.iter()) {
+			assert_eq!(frozen_num(s, arr), f64::from(i));
+		}
+	});
+	heap.collect();
+	assert_empty(heap);
+}
+
+pub fn builder_window(heap: &mut Heap) {
+	heap.scope(|s| {
+		let built = {
+			scope!(let c, s, escapable);
+			let arrs: Vec<_> = (0..64u32)
+				.map(|i| {
+					c.alloc(ArrRooted {
+						items: vec![StackValRooted::Num(f64::from(i))],
+					})
+				})
+				.collect();
+			let src = c.alloc(TakenRooted { items: arrs });
+			let built = c.build(|b| {
+				jrsonnet_gc::collect();
+				jrsonnet_gc::with_scope(|n| {
+					for i in 0..64u32 {
+						n.alloc(ArrRooted {
+							items: vec![StackValRooted::Num(f64::from(i))],
+						});
+					}
+				});
+				fresh!(
+					b,
+					Taken {
+						items: b.copy(&src.items),
+					}
+				)
+			});
+			c.escape::<Member<Taken>>(built)
+		};
+		churn(s, 2000);
+		s.collect();
+		churn(s, 2000);
+		assert_eq!(built.items.len(), 64);
+		for (i, arr) in (0u32..).zip(built.items.iter()) {
+			assert_eq!(frozen_num(s, arr), f64::from(i));
+		}
+	});
+	heap.collect();
+	assert_empty(heap);
+}
+
+#[derive(Leaf)]
+#[leaf(non_moving)]
+pub struct Text(pub Vec<String>);
+
+#[derive(Trace)]
+pub struct Pick {
+	pub word: HeapProj<Text, str>,
+}
+
+pub fn projections(heap: &mut Heap) {
+	heap.scope(|s| {
+		let picks = s.alloc_as::<GcCellVec<Member<Pick>>>(Vec::new());
+		for i in 0..64usize {
+			scope!(let c, s);
+			let text = c.alloc(Text((0..=i).map(|j| format!("w{j}")).collect()));
+			let word = Proj::new(text).project(|t| t.0[i].as_str());
+			picks.push(c.alloc(PickRooted { word }));
+		}
+		churn(s, 2000);
+		s.collect();
+		churn(s, 2000);
+		for i in 0..64usize {
+			let pick = picks.get(i, s).expect("in bounds");
+			assert_eq!(&*pick.word.get(), format!("w{i}"));
+		}
+	});
+	heap.collect();
+	assert_empty(heap);
+}
+
 pub type Case = (&'static str, fn(&mut Heap));
 
 pub fn heap_copy(heap: &mut Heap) {
@@ -680,7 +858,7 @@ pub fn heap_copy(heap: &mut Heap) {
 						StackValRooted::Str(i.to_string().into())
 					};
 					let arr = c.alloc(ArrRooted { items: vec![item] });
-					(i.to_string(), StackValRooted::Arr(arr))
+					(i.to_string().into(), StackValRooted::Arr(arr))
 				})
 				.collect();
 			let src = c.alloc(ObjRooted { fields });
@@ -700,7 +878,7 @@ pub fn heap_copy(heap: &mut Heap) {
 		let fields = copy.fields.borrow();
 		assert_eq!(fields.len(), 32);
 		for (i, (k, v)) in (0u32..).zip(fields.iter()) {
-			assert_eq!(*k, i.to_string());
+			assert_eq!(&**k, i.to_string());
 			let StackVal::Arr(arr) = v else {
 				panic!("expected array")
 			};
@@ -719,11 +897,11 @@ pub fn heap_copy(heap: &mut Heap) {
 #[derive(Trace)]
 #[gc(drop = deferred)]
 pub struct Holder {
-	pub list: GcVec<Member<Arr>>,
-	pub slots: GcVec<Option<Member<Arr>>>,
+	pub list: GcCellVec<Member<Arr>>,
+	pub slots: GcCellVec<Option<Member<Arr>>>,
 	pub once: GcOnceCell<Member<Arr>>,
 	pub cell: GcCell<Option<Member<Arr>>>,
-	pub map: GcMap<u32, Member<Arr>>,
+	pub map: GcCellMap<u32, Member<Arr>>,
 	pub frame: Vec<GcOnceCell<Member<Arr>>>,
 }
 
@@ -969,6 +1147,10 @@ pub const CASES: &[Case] = &[
 	("dyn_objects", dyn_objects),
 	("gc_map", gc_map),
 	("heap_copy", heap_copy),
+	("frozen_containers", frozen_containers),
+	("take_slice", take_slice),
+	("builder_window", builder_window),
+	("projections", projections),
 	("old_to_young", old_to_young),
 	("old_to_young_batch", old_to_young_batch),
 	("inline_slots", inline_slots),

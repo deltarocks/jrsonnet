@@ -80,4 +80,4 @@ note: required by a bound in `copy_unrooted`
   |                      ^^^^^^^^ required by this bound in `RootClone::copy_unrooted`
 ...
   |     unsafe fn copy_unrooted(&self) -> Self;
-  |               ------------- required by a bound in this associated function
+  |

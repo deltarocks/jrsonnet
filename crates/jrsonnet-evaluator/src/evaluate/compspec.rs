@@ -1,6 +1,6 @@
 #[cfg(feature = "exp-object-iteration")]
 use jrsonnet_gc::IStr;
-use jrsonnet_gc::{GcVec, Local, RootClone as _, Scope, scope};
+use jrsonnet_gc::{GcCellVec, Local, Scope, scope};
 use jrsonnet_types::ValType;
 
 use super::{
@@ -17,7 +17,7 @@ use crate::{
 	bail,
 	error::ErrorKind::*,
 	evaluate::{evaluate, evaluate_trivial, expr_thunk},
-	lir::Lir,
+	lir::{Lir, LirExt as _, project_variant},
 	val::HeapVal,
 };
 
@@ -116,7 +116,7 @@ pub fn evaluate_obj_comp<'s>(
 		builder.with_super(super_obj);
 	}
 
-	let specs = comp.project(comp.get().compspecs.as_slice());
+	let specs = comp.project(|c| c.compspecs.as_slice());
 	let cached_overs = cache_overs(s, ctx, specs)?;
 	if comp.this.is_some() || comp.uses_super {
 		evaluate_compspecs(
@@ -129,9 +129,9 @@ pub fn evaluate_obj_comp<'s>(
 			&mut ObjCompCollectorUnbound {
 				builder: &mut builder,
 				frame_shape: &comp.get().frame_shape,
-				locals: comp.project(comp.get().locals.as_slice()),
+				locals: comp.project(|c| c.locals.as_slice()),
 				this_slot: comp.this,
-				field: comp.project(&comp.get().field),
+				field: comp.project(|c| &c.field),
 			},
 		)?;
 	} else {
@@ -145,8 +145,8 @@ pub fn evaluate_obj_comp<'s>(
 			&mut ObjCompCollectorStatic {
 				builder: &mut builder,
 				frame_shape: &comp.get().frame_shape,
-				locals: comp.project(comp.get().locals.as_slice()),
-				field: comp.project(&comp.get().field),
+				locals: comp.project(|c| c.locals.as_slice()),
+				field: comp.project(|c| &c.field),
 			},
 		)?;
 	}
@@ -160,7 +160,7 @@ pub fn evaluate_arr_comp<'s>(
 	ctx: Context<'s>,
 	comp: Lir<'s, LArrComp>,
 ) -> Result<LocalVal<'s>> {
-	let specs = comp.project(comp.get().compspecs.as_slice());
+	let specs = comp.project(|c| c.compspecs.as_slice());
 	let cached_overs = cache_overs(s, ctx, specs)?;
 
 	// Eager fast-path: when the comp has only `if` and `for { destruct: Full(_) }`
@@ -179,7 +179,7 @@ pub fn evaluate_arr_comp<'s>(
 		}) {
 			break 'eager;
 		}
-		let out = s.alloc_as::<GcVec<HeapVal>>(Vec::new());
+		let out = s.alloc_as::<GcCellVec<HeapVal>>(Vec::new());
 		if evaluate_compspecs_eager(
 			s,
 			ctx,
@@ -194,8 +194,7 @@ pub fn evaluate_arr_comp<'s>(
 		{
 			break 'eager;
 		}
-		let items = out.root(s);
-		return Ok(LocalVal::Arr(LocalArr::eager(s, items)));
+		return Ok(LocalVal::Arr(LocalArr::eager_from_cell_vec(s, out)));
 	}
 
 	let mut items: Vec<Thunk<'s>> = Vec::new();
@@ -294,7 +293,7 @@ fn evaluate_compspecs_eager<'s>(
 	cached_overs: &[Option<CachedOver<'s>>],
 	idx: usize,
 	guaranteed_reserve: usize,
-	out: Local<'s, GcVec<HeapVal>>,
+	out: Local<'s, GcCellVec<HeapVal>>,
 	value: (&ClosureShape, Lir<'s>),
 ) -> Result<()> {
 	if idx >= specs.len() {
@@ -373,25 +372,24 @@ fn evaluate_compspecs<'s>(
 		collector.reserve(guaranteed_reserve);
 		return collector.collect(s, ctx);
 	}
-	match &specs.get()[idx] {
+	let spec = specs.project(|v| &v[idx]);
+	match spec.get() {
 		LCompSpec::If(cond) => {
 			if comp_condition(s, ctx, specs.expr(*cond))? {
 				evaluate_compspecs(s, ctx, specs, cached_overs, idx + 1, 0, collector)?;
 			}
 		}
 		LCompSpec::For {
-			frame_shape,
-			destruct: dst,
-			over,
-			..
+			frame_shape, over, ..
 		} => {
+			let dst = project_variant!(spec, LCompSpec::For { destruct, .. } => destruct);
 			let arr = comp_array(s, ctx, cached_overs[idx], specs.expr(*over))?;
 			let inner_reserve = guaranteed_reserve.max(1) * arr.len();
 			let packed = ctx.pack_captures_sup_this(s, frame_shape);
 			for i in 0..arr.len32() {
 				let item = arr.get_lazy32(s, i).expect("in bounds");
 				let inner_ctx = packed.enter(s, |s, fill, ctx| {
-					destruct(s, specs.project(dst), fill, item, ctx);
+					destruct(s, dst, fill, item, ctx);
 				});
 				evaluate_compspecs(
 					s,
@@ -409,11 +407,11 @@ fn evaluate_compspecs<'s>(
 			frame_shape,
 			key,
 			visibility,
-			value,
 			over,
 			..
 		} => {
 			use jrsonnet_ir::Visibility;
+			let value = project_variant!(spec, LCompSpec::ForObj { value, .. } => value);
 			let obj = if let Some(CachedOver::Obj(cached)) = cached_overs[idx] {
 				cached
 			} else {
@@ -449,7 +447,7 @@ fn evaluate_compspecs<'s>(
 					.expect("field exists, just enumerated");
 				let inner_ctx = packed.enter(s, |s, fill, ctx| {
 					fill.set(*key, Thunk::evaluated(key_val));
-					destruct(s, specs.project(value), fill, value_thunk, ctx);
+					destruct(s, value, fill, value_thunk, ctx);
 				});
 				evaluate_compspecs(
 					s,

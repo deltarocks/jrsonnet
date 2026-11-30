@@ -10,8 +10,9 @@ error[E0277]: `dyn Shape` is not a gc trait object
 note: required by a bound in `jrsonnet_gc::Scope::<'s>::alloc_dyn`
   --> src/scope.rs
    |
+   | impl<'s> Scope<'s> {
+...
    |     pub fn alloc_dyn<'r, D, R>(&mut self, value: R) -> Local<'s, D>
-   |            --------- required by a bound in this associated function
 ...
    |         D: ?Sized + DynCoerce<R::Heap>,
    |                     ^^^^^^^^^^^^^^^^^^ required by this bound in `Scope::<'s>::alloc_dyn`

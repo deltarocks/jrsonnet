@@ -5,7 +5,7 @@ error[E0277]: `jrsonnet_gc::Member<u32>` may hold gc pointers, but is used where
   |        ^^^^^^^^^^^^^^^^^^^^^^^^ the trait `NoGc` is not implemented for `jrsonnet_gc::Member<u32>`
   |
   = note: contents of `Rc`, `Arc`, `RefCell`, `Cell` and `OnceCell`, set elements, map keys, and `#[gc(leaf)]` or `#[derive(Leaf)]` fields are not traced
-  = note: use `GcCell`, `GcOnceCell`, `GcVec` or `GcMap` for traced containers, and `#[derive(Leaf)]` for plain data
+  = note: use `GcCell`, `GcOnceCell`, `GcCellVec` or `GcCellMap` for traced containers, and `#[derive(Leaf)]` for plain data
   = help: the following other types implement trait `NoGc`:
             ()
             (A, B)

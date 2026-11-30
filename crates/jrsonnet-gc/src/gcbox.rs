@@ -41,6 +41,15 @@ impl<D: ?Sized> DynVTable<D> {
 	message = "`{Self}` can't be pointed to by gc pointers",
 	note = "sized types need `#[derive(Trace)]` or `#[derive(Leaf)]`, trait objects need `gc_dyn!`"
 )]
+/// Type which can be pointed to by gc pointers.
+///
+/// Implemented for every sized [`Trace`] type, for the trait objects
+/// registered using [`gc_dyn!`](crate::gc_dyn), and for
+/// [`InlineSlots`](crate::InlineSlots).
+///
+/// # Safety
+///
+/// Not intended to be implemented manually.
 pub unsafe trait GcPointee: 'static {
 	#[doc(hidden)]
 	unsafe fn value_ptr(raw: RawGc) -> *const Self;
@@ -57,12 +66,23 @@ unsafe impl<T: Trace> GcPointee for T {
 	message = "`{Self}` is not a gc trait object",
 	note = "register it with `gc_dyn!({Self})`"
 )]
+/// Trait object type, which is registered using [`gc_dyn!`](crate::gc_dyn).
+///
+/// # Safety
+///
+/// Not intended to be implemented manually.
 pub unsafe trait DynPointee: GcPointee {}
 
 #[diagnostic::on_unimplemented(
 	message = "`{Self}` is not a gc trait object",
 	note = "register it with `gc_dyn!({Self})`"
 )]
+/// Trait object type, which the gc type `T` can be allocated as, see
+/// [`Scope::alloc_dyn`](crate::Scope::alloc_dyn).
+///
+/// # Safety
+///
+/// Not intended to be implemented manually, use [`gc_dyn!`](crate::gc_dyn).
 pub unsafe trait DynCoerce<T: Trace>: DynPointee {
 	#[doc(hidden)]
 	const VTABLE: &'static DynVTable<Self>;
@@ -108,6 +128,36 @@ pub mod __private {
 	}
 }
 
+/// Registers a trait object type as a target of gc pointers.
+///
+/// After `gc_dyn!(dyn Trait)`, any gc type implementing `Trait` can be
+/// allocated as `dyn Trait` using [`Scope::alloc_dyn`], resulting in
+/// `Local<dyn Trait>`/`Member<dyn Trait>`. The trait should be `'static`.
+///
+/// ```
+/// use jrsonnet_gc::{Leaf, Local, gc_dyn, with_scope};
+///
+/// trait Shape: 'static {
+/// 	fn area(&self) -> u32;
+/// }
+/// gc_dyn!(dyn Shape);
+///
+/// #[derive(Leaf)]
+/// struct Square(u32);
+/// impl Shape for Square {
+/// 	fn area(&self) -> u32 {
+/// 		self.0 * self.0
+/// 	}
+/// }
+///
+/// with_scope(|s| {
+/// 	let shape: Local<dyn Shape> = s.alloc_dyn(Square(3));
+/// 	assert_eq!(shape.area(), 9);
+/// 	assert!(shape.downcast::<Square>().is_ok());
+/// });
+/// ```
+///
+/// [`Scope::alloc_dyn`]: crate::Scope::alloc_dyn
 #[macro_export]
 macro_rules! gc_dyn {
 	(dyn $($tr:tt)+) => {
@@ -190,6 +240,10 @@ pub(crate) struct GcBox<T: ?Sized> {
 	pub(crate) value: T,
 }
 
+/// Untyped pointer to a gc object.
+///
+/// Opaque, it is only passed around by the implementations of
+/// [`Rootable::visit_locals`](crate::Rootable::visit_locals).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(transparent)]
 pub struct RawGc(pub(crate) NonNull<Header>);

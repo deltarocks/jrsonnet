@@ -981,6 +981,7 @@ pub fn format(input: &str, opts: &FormatOptions) -> Result<String, SnippetBuilde
 			max_width: opts.max_width,
 			use_tabs: opts.use_tabs,
 			new_line_text: "\n",
+			output_capacity: input.len() + input.len() / 10,
 		},
 	))
 }

@@ -7,6 +7,36 @@ use syn::{
 	Lifetime, Path, PathArguments, Result, Type, parse_macro_input, parse_quote,
 };
 
+/// Derives `Trace`, `Rootable` and the related traits for the heap form of a
+/// gc type, and generates its rooted mirror.
+///
+/// The derive is applied to the heap form: the type whose gc pointers are
+/// `Member`s. The generated rooted mirror has the same shape, a scope
+/// lifetime, and the fields replaced with their rooted forms (`Local` in
+/// place of `Member`). It is named `Foo` for `HeapFoo`, and `FooRooted` for
+/// `Foo`.
+///
+/// The type should not implement `Drop`.
+///
+/// # Type attributes
+///
+/// - `#[gc(drop = none | deferred | send)]` - how the drop glue of the type
+///   is run, see `DropKind`. Defaults to `none`, so the types having drop
+///   glue need to declare either `deferred` or `send`.
+/// - `#[gc(non_moving)]` - objects of the type are never moved by the
+///   collector, implements `NonMoving`.
+/// - `#[gc(no_root)]` - do not implement `RootClone`, the value can't be
+///   copied out of the heap.
+/// - `#[gc(rooted = Name)]` - name of the rooted mirror.
+/// - `#[gc(rooted_derive(Clone, ...))]` - derives for the rooted mirror.
+/// - `#[gc(unsafe_drop)]` - allow the type to implement `Drop`.
+/// - `#[gc(crate = path)]` - path to the `jrsonnet_gc` crate.
+///
+/// # Field attributes
+///
+/// - `#[gc(leaf)]` - the field holds no gc pointers (is `NoGc`), and has the
+///   same type in the rooted mirror.
+/// - `#[gc(unsafe_skip)]` - do not trace the field, with no checks.
 #[proc_macro_derive(Trace, attributes(gc))]
 pub fn derive_trace(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
@@ -16,6 +46,18 @@ pub fn derive_trace(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 	}
 }
 
+/// Derives `Trace`, `NoGc`, `Rootable` and the related traits for a type
+/// which holds no gc pointers.
+///
+/// Every field should be `NoGc`. The heap and the rooted forms of the type
+/// are the type itself. `RootClone` is only implemented if the type is
+/// `Clone`, and `SendDrop` if it is `Send`.
+///
+/// # Type attributes
+///
+/// - `#[leaf(non_moving)]` - objects of the type are never moved by the
+///   collector, implements `NonMoving`.
+/// - `#[leaf(crate = path)]` - path to the `jrsonnet_gc` crate.
 #[proc_macro_derive(Leaf, attributes(leaf))]
 pub fn derive_leaf(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 	let input = parse_macro_input!(input as DeriveInput);
@@ -165,6 +207,7 @@ struct TypeAttrs {
 	leaf: bool,
 	unsafe_drop: bool,
 	no_root: bool,
+	trace_only: bool,
 	non_moving: bool,
 	rooted: Option<Ident>,
 	rooted_derive: Vec<Path>,
@@ -183,6 +226,8 @@ fn parse_type_attrs(attrs: &[Attribute]) -> Result<TypeAttrs> {
 				out.unsafe_drop = true;
 			} else if meta.path.is_ident("no_root") {
 				out.no_root = true;
+			} else if meta.path.is_ident("trace_only") {
+				out.trace_only = true;
 			} else if meta.path.is_ident("non_moving") {
 				out.non_moving = true;
 			} else if meta.path.is_ident("rooted") {
@@ -232,6 +277,7 @@ enum FieldMode {
 	Normal,
 	Skip,
 	Leaf,
+	Copy,
 }
 
 fn parse_field_mode(attrs: &[Attribute]) -> Result<FieldMode> {
@@ -242,6 +288,8 @@ fn parse_field_mode(attrs: &[Attribute]) -> Result<FieldMode> {
 				mode = FieldMode::Skip;
 			} else if meta.path.is_ident("leaf") {
 				mode = FieldMode::Leaf;
+			} else if meta.path.is_ident("copy") {
+				mode = FieldMode::Copy;
 			} else {
 				return Err(meta.error("unknown gc field attribute"));
 			}
@@ -406,16 +454,16 @@ impl Ctx {
 						let (m, u) = self.map_ty(inner);
 						(quote! { ::core::option::Option<#m> }, u)
 					}
-					("GcVec", [inner]) => {
-						let (m, u) = self.map_ty(inner);
-						(quote! { ::std::vec::Vec<#m> }, u)
+					("GcCellVec" | "GcSlice", [inner]) => {
+						let (m, _) = self.map_ty(inner);
+						(quote! { ::std::vec::Vec<#m> }, true)
 					}
-					("GcMap", [k, v, rest @ ..]) => {
-						let (mk, uk) = self.map_ty(k);
-						let (mv, uv) = self.map_ty(v);
+					("GcCellMap" | "GcMap", [k, v, rest @ ..]) => {
+						let (mk, _) = self.map_ty(k);
+						let (mv, _) = self.map_ty(v);
 						(
 							quote! { ::std::collections::HashMap<#mk, #mv #(, #rest)*> },
-							uk || uv,
+							true,
 						)
 					}
 					("Option" | "Vec" | "Box", [inner]) => {
@@ -664,9 +712,15 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 	let mut trace_generics = trace_generics;
 	{
 		let wc = trace_generics.make_where_clause();
-		for f in all_fields().filter(|f| f.mode == FieldMode::Leaf) {
+		for f in all_fields() {
 			let ty = &f.ty;
-			wc.predicates.push(parse_quote! { #ty: #krate::NoGc });
+			match f.mode {
+				FieldMode::Leaf => wc.predicates.push(parse_quote! { #ty: #krate::NoGc }),
+				FieldMode::Copy => wc
+					.predicates
+					.push(parse_quote! { #ty: ::core::marker::Copy }),
+				FieldMode::Normal | FieldMode::Skip => {}
+			}
 		}
 	}
 	let (t_impl, _, t_where) = trace_generics.split_for_impl();
@@ -765,7 +819,17 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 		} else {
 			quote! { #[derive(#(#derives),*)] }
 		};
-		let mirror_params = mirror_generics.params.iter();
+		let lt_name = lt.to_string();
+		let uses_lt = all_fields().any(|f| f.mapped.to_string().contains(&lt_name));
+		let (def_name, def_generics) = if uses_lt {
+			(rooted_name.clone(), mirror_generics.clone())
+		} else {
+			(
+				format_ident!("__{}", rooted_name),
+				rootable_generics.clone(),
+			)
+		};
+		let mirror_params = def_generics.params.iter();
 		let body = if is_enum {
 			let vs = variants.iter().map(|v| {
 				let id = v.ident.as_ref().expect("enum variant");
@@ -784,7 +848,7 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 					Style::Unit => quote! { #id },
 				}
 			});
-			quote! { #derive_attr #[allow(non_camel_case_types)] #vis enum #rooted_name < #(#mirror_params),* > #m_where { #(#vs),* } }
+			quote! { #derive_attr #[allow(non_camel_case_types)] #vis enum #def_name < #(#mirror_params),* > #m_where { #(#vs),* } }
 		} else {
 			let v = &variants[0];
 			let fs = v.fields.iter().map(|f| {
@@ -799,12 +863,23 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 			});
 			match v.style {
 				Style::Named => {
-					quote! { #derive_attr #[allow(non_camel_case_types)] #vis struct #rooted_name < #(#mirror_params),* > #m_where { #(#fs),* } }
+					quote! { #derive_attr #[allow(non_camel_case_types)] #vis struct #def_name < #(#mirror_params),* > #m_where { #(#fs),* } }
 				}
 				Style::Tuple => {
-					quote! { #derive_attr #[allow(non_camel_case_types)] #vis struct #rooted_name < #(#mirror_params),* > ( #(#fs),* ) #m_where; }
+					quote! { #derive_attr #[allow(non_camel_case_types)] #vis struct #def_name < #(#mirror_params),* > ( #(#fs),* ) #m_where; }
 				}
 				Style::Unit => unreachable!("unit struct has no lifetime-using fields"),
+			}
+		};
+		let body = if uses_lt {
+			body
+		} else {
+			let alias_params = mirror_generics.params.iter();
+			let (_, def_ty, _) = def_generics.split_for_impl();
+			quote! {
+				#body
+				#[allow(type_alias_bounds, non_camel_case_types)]
+				#vis type #rooted_name < #(#alias_params),* > = #def_name #def_ty;
 			}
 		};
 		(body, quote! { #rooted_name #m_ty })
@@ -1005,7 +1080,7 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 	} else {
 		let mut g = input.generics.clone();
 		let wc = g.make_where_clause();
-		for f in all_fields() {
+		for f in all_fields().filter(|f| f.mode != FieldMode::Copy) {
 			let ty = &f.ty;
 			wc.predicates.push(parse_quote! { #ty: #krate::SendDrop });
 		}
@@ -1031,6 +1106,17 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 		} else {
 			quote! {}
 		};
+
+	if attrs.trace_only {
+		return Ok(quote! {
+			#send_drop_impl
+			#none_check
+			#trace_impl
+			#non_moving_impl
+			#nogc_impl
+			#drop_guard
+		});
+	}
 
 	Ok(quote! {
 		#mirror_def

@@ -16,7 +16,3 @@ error[E0277]: drop glue of `Rc<str>` may not run on a gc worker thread
             (A, B, C, D, E, F, G, H)
           and $N others
   = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
-help: add `#![feature(trivial_bounds)]` to the crate attributes to enable
-  |
-1 + #![feature(trivial_bounds)]
-  |

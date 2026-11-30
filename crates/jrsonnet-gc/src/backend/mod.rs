@@ -21,6 +21,9 @@ pub(crate) use mmtk::MmtkBackend as Backend;
 #[cfg(all(feature = "mmtk", any(windows, target_family = "wasm")))]
 compile_error!("the mmtk backend is only supported on linux and macos");
 
+/// Name of the collector backend selected at compile time.
+///
+/// `"marksweep"` by default, `"mmtk-sticky-immix"` with the `mmtk` feature.
 pub const BACKEND: &str = if cfg!(feature = "mmtk") {
 	"mmtk-sticky-immix"
 } else {

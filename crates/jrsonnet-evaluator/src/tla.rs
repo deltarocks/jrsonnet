@@ -43,20 +43,20 @@ impl TlaArg {
 			Self::LocalVal(val) => Ok(Thunk::evaluated(val.to_val(s))),
 			Self::Import(p) => with_state(|state| {
 				let resolved = state.resolve_from_default(&p.as_str())?;
-				Ok(Thunk::memoized(s, (resolved,), |s, (resolved,)| {
+				Ok(Thunk!(s, move |s| {
 					with_state(|state| state.import_resolved_in(s, resolved))
 				}))
 			}),
 			Self::ImportStr(p) => with_state(|state| {
 				let resolved = state.resolve_from_default(&p.as_str())?;
-				Ok(Thunk::memoized(s, (resolved,), |_s, (resolved,)| {
+				Ok(Thunk!(s, move |_s| {
 					with_state(|state| state.import_resolved_str(resolved).map(LocalVal::string))
 				}))
 			}),
 			Self::InlineCode(p) => {
 				let resolved =
 					SourcePath::new(SourceFifo("<inline code>".to_owned(), p.as_bytes().into()));
-				Ok(Thunk::memoized(s, (resolved,), |s, (resolved,)| {
+				Ok(Thunk!(s, move |s| {
 					with_state(|state| state.import_resolved_in(s, resolved))
 				}))
 			}

@@ -70,6 +70,16 @@ impl GlobalSlab {
 	}
 }
 
+/// Persistent root: keeps a gc object alive until the handle is dropped,
+/// independently of any scope.
+///
+/// It has no lifetime, so it can be stored in ordinary (non-gc) data
+/// structures, and it is the way to keep objects between the
+/// [`with_scope`](crate::with_scope) calls. Cloning creates another
+/// independent root of the same object.
+///
+/// The handle belongs to the heap it was created in, and can't be sent to
+/// another thread.
 pub struct Global<T: ?Sized> {
 	slab: Rc<GlobalSlab>,
 	idx: usize,
@@ -77,6 +87,7 @@ pub struct Global<T: ?Sized> {
 }
 
 impl<T: ?Sized + GcPointee> Global<T> {
+	/// Creates a persistent root for the object.
 	pub fn new(scope: &Scope<'_>, local: Local<'_, T>) -> Self {
 		let slab = scope.heap().globals().clone();
 		let idx = slab.insert(local.raw());
@@ -94,17 +105,34 @@ impl<T: ?Sized + GcPointee> Global<T> {
 		);
 	}
 
+	/// Roots the object in `scope`.
+	///
+	/// # Panics
+	///
+	/// If `scope` belongs to a different heap, or the heap of the handle is
+	/// already destroyed.
 	pub fn root<'s>(&self, scope: &Scope<'s>) -> Local<'s, T> {
 		self.check(scope);
 		scope.root_raw(self.slab.get(self.idx))
 	}
 
+	/// Borrows the object without rooting it in the scope.
+	///
+	/// # Panics
+	///
+	/// Same as [`root`](Self::root).
 	pub fn get<'a>(&'a self, scope: &'a Scope<'_>) -> &'a T {
 		self.check(scope);
 		let raw = self.slab.get(self.idx);
 		unsafe { &*T::value_ptr(raw) }
 	}
 
+	/// Runs `f` with a new root scope of the current thread heap (see
+	/// [`with_scope`](crate::with_scope)), and the object rooted in it.
+	///
+	/// # Panics
+	///
+	/// Same as [`root`](Self::root).
 	pub fn with<R>(&self, f: impl for<'s> FnOnce(&mut Scope<'s>, Local<'s, T>) -> R) -> R {
 		crate::with_scope(|s| {
 			let local = self.root(s);
@@ -112,6 +140,7 @@ impl<T: ?Sized + GcPointee> Global<T> {
 		})
 	}
 
+	/// Whether both handles point to the same object.
 	pub fn ptr_eq(a: &Self, b: &Self) -> bool {
 		Rc::ptr_eq(&a.slab, &b.slab) && a.slab.get(a.idx) == b.slab.get(b.idx)
 	}

@@ -10,6 +10,8 @@ error[E0277]: `Plain` can't be moved into the gc heap
 note: required by a bound in `jrsonnet_gc::Scope::<'s>::alloc`
  --> src/scope.rs
   |
+  | impl<'s> Scope<'s> {
+...
   |     pub fn alloc<'r, R: IntoHeap<'r>>(&mut self, value: R) -> Local<'s, R::Heap> {
   |                         ^^^^^^^^^^^^ required by this bound in `Scope::<'s>::alloc`
 help: consider borrowing here
@@ -71,5 +73,7 @@ help: the trait `IntoHeap<'_>` is not implemented for `Plain`
 note: required by a bound in `jrsonnet_gc::Scope::<'s>::alloc`
  --> src/scope.rs
   |
+  | impl<'s> Scope<'s> {
+...
   |     pub fn alloc<'r, R: IntoHeap<'r>>(&mut self, value: R) -> Local<'s, R::Heap> {
   |                         ^^^^^^^^^^^^ required by this bound in `Scope::<'s>::alloc`

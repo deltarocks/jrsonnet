@@ -15,6 +15,15 @@ use crate::{
 	trace::{DropKind, Trace, Visitor},
 };
 
+/// Gc object consisting of a header `H`, followed by a fixed number of
+/// write-once slots of `T`, all in a single allocation.
+///
+/// The number of slots is chosen at allocation time, see
+/// [`Scope::alloc_slots`]. The type is unsized, so it is only used behind gc
+/// pointers: `Local<InlineSlots<H, T>>`, `Member<InlineSlots<H, T>>`. It
+/// dereferences to the header.
+///
+/// [`Scope::alloc_slots`]: crate::Scope::alloc_slots
 #[repr(C)]
 pub struct InlineSlots<H, T> {
 	len: usize,
@@ -167,24 +176,42 @@ impl<H, T> Deref for InlineSlots<H, T> {
 }
 
 impl<H, T> InlineSlots<H, T> {
+	/// Number of slots, both set and unset.
 	pub fn len(&self) -> usize {
 		self.slots.len()
 	}
 
+	/// Whether there are no slots.
 	pub fn is_empty(&self) -> bool {
 		self.slots.is_empty()
 	}
 
+	/// The header.
 	pub fn head(&self) -> &H {
 		&self.head
 	}
 
+	/// Borrows the heap form of the slot value, `None` if the slot is not
+	/// set yet.
+	///
+	/// # Panics
+	///
+	/// If `idx` is out of bounds.
 	pub fn get(&self, idx: usize) -> Option<&T> {
 		unsafe { &*self.slots[idx].get() }.as_ref()
 	}
 }
 
 impl<H: Trace, T: Rootable> InlineSlots<H, T> {
+	/// Sets the slot value.
+	///
+	/// # Errors
+	///
+	/// If the slot is already set.
+	///
+	/// # Panics
+	///
+	/// If `idx` is out of bounds.
 	pub fn set(&self, idx: usize, value: T::Rooted<'_>) -> Result<(), AlreadySet> {
 		let slot = &self.slots[idx];
 		if unsafe { &*slot.get() }.is_some() {
@@ -198,6 +225,12 @@ impl<H: Trace, T: Rootable> InlineSlots<H, T> {
 }
 
 impl<H, T: RootClone> InlineSlots<H, T> {
+	/// Copies the slot value out, rooting it in `scope`, `None` if the slot
+	/// is not set yet.
+	///
+	/// # Panics
+	///
+	/// If `idx` is out of bounds.
 	pub fn get_rooted<'s>(&self, idx: usize, scope: &Scope<'s>) -> Option<T::Rooted<'s>> {
 		self.get(idx).map(|v| v.root(scope))
 	}

@@ -8,7 +8,7 @@ pub const CHASE_ROUNDS: u32 = 100;
 
 pub mod gc {
 	use jrsonnet_gc::{
-		GcCell, GcOnceCell, GcVec, Global, Heap, Local, Member, Scope, Trace, scope,
+		GcCell, GcCellVec, GcOnceCell, Global, Heap, Local, Member, Scope, Trace, scope,
 	};
 
 	#[derive(Trace)]
@@ -36,7 +36,7 @@ pub mod gc {
 	#[gc(drop = send)]
 	pub struct Env {
 		pub parent: Option<Member<Env>>,
-		pub slots: GcVec<Member<Thunk>>,
+		pub slots: GcCellVec<Member<Thunk>>,
 		pub this: GcOnceCell<Member<Obj>>,
 	}
 

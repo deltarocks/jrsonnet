@@ -12,6 +12,7 @@ use jrsonnet_gc::{IStr, Scope};
 use jrsonnet_macros::builtin;
 use lru::LruCache;
 
+#[derive(Clone)]
 pub struct RegexCacheInner {
 	cache: RefCell<LruCache<IStr, Rc<Regex>, FxBuildHasher>>,
 }
@@ -25,6 +26,7 @@ impl Default for RegexCacheInner {
 		}
 	}
 }
+jrsonnet_gc::unsafe_leaf!(RegexCacheInner);
 pub type RegexCache = Rc<RegexCacheInner>;
 impl RegexCacheInner {
 	fn parse(&self, pattern: IStr) -> Result<Rc<Regex>> {
@@ -85,7 +87,7 @@ fn regex_match_inner<'s>(
 }
 
 #[builtin(fields(
-    #[gc(unsafe_skip)] cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
 pub fn builtin_regex_partial_match<'s>(
 	this: &builtin_regex_partial_match,
@@ -98,7 +100,7 @@ pub fn builtin_regex_partial_match<'s>(
 }
 
 #[builtin(fields(
-    #[gc(unsafe_skip)] cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
 pub fn builtin_regex_full_match<'s>(
 	this: &builtin_regex_full_match,
@@ -117,7 +119,7 @@ pub fn builtin_regex_quote_meta(pattern: String) -> String {
 }
 
 #[builtin(fields(
-    #[gc(unsafe_skip)] cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
 pub fn builtin_regex_replace(
 	this: &builtin_regex_replace,
@@ -131,7 +133,7 @@ pub fn builtin_regex_replace(
 }
 
 #[builtin(fields(
-    #[gc(unsafe_skip)] cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
 pub fn builtin_regex_global_replace(
 	this: &builtin_regex_global_replace,

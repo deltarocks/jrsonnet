@@ -57,7 +57,7 @@ mmtk = { version = "=0.33.0", default-features = false }
 # Parsing, manifestification is implemented manually everywhere
 serde = "1.0.228"
 serde_json = "1.0.149"
-serde-saphyr = { version = "2.1.0", default-features = false, features = [
+serde-saphyr = { version = "3", default-features = false, features = [
   "deserialize",
 ] }
 
@@ -66,10 +66,10 @@ anyhow = "1.0.101"
 thiserror = "2.0.18"
 
 # Code formatting
-dprint-core = "0.75.2"
+dprint-core = "0.80.0"
 
 # Evaluator
-stacker = "0.1.23"
+jrsonnet-stacker = "0.1.23"
 smallvec = "1.16.3"
 educe = { version = "0.8.1", default-features = false }
 url = "2.5.8"
@@ -106,24 +106,23 @@ strsim = "0.11.1"
 proc-macro2 = "1.0"
 quote = "1.0"
 syn = "3.0.3"
+syn-dissect-closure = "0.2.2"
 drop_bomb = "0.1.5"
 base64 = "0.23.0"
 indexmap = "2.13.0"
 itertools = "0.15.0"
 xshell = "0.2.7"
-rstest = "0.28"
+rstest = "0.29"
 
 regex = "1.12"
 lru = "0.19.0"
  
-syn-dissect-closure = "0.2.1"
-
 # Tests/benchmarks
 insta = { version = "1.46", features = ["glob"] }
 criterion = { version = "0.8" }
 trybuild = "1.0"
 strip-ansi-escapes = "0.2.1"
-nix = { version = "0.31", features = ["process"] }
+nix = { version = "0.32", features = ["process"] }
 
 # Web
 wasm-bindgen = "=0.2.130"
@@ -139,9 +138,10 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 directories = "6"
-gix = { version = "0.90.0", features = ["blocking-network-client"] }
+gix = { version = "0.91.0", features = ["blocking-network-client"] }
 camino = { version = "1.2.2", features = ["serde1"] }
 rustls = { version = "0.23", default-features = false }
+rustls-rustcrypto = "0.1.0-pre.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -204,9 +204,6 @@ codegen-units = 1
 debug = 0
 panic = "abort"
 strip = true
-
-[patch.crates-io]
-stacker = { path = "../stacker" }
 
 [profile.releasedebug]
 inherits = "release"

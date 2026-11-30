@@ -1,7 +1,8 @@
 use std::fmt::{self, Debug};
 
 use jrsonnet_gc::{
-	IStr, InlineSlots, Local, Member, OptMember, RootClone as _, Rootable as _, Scope, Trace,
+	Builder, Fresh, IStr, InlineSlots, Local, Member, OptMember, RootClone as _, Scope, Trace,
+	fresh,
 };
 
 use crate::{
@@ -107,19 +108,17 @@ impl<'s> PackedContextSupThis<'s> {
 	}
 }
 
-unsafe fn alloc_context<'s>(
+fn alloc_context<'s>(
 	s: &mut Scope<'s>,
 	n_captures: u32,
 	n_locals: usize,
-	head: impl FnOnce(&Scope<'s>) -> ContextHead,
-	mut capture: impl FnMut(&Scope<'s>, usize) -> HeapThunk,
+	head: impl for<'w> FnOnce(&Builder<'w, 's>) -> Fresh<'w, ContextHead>,
+	mut capture: impl for<'w> FnMut(&Builder<'w, 's>, usize) -> Fresh<'w, HeapThunk>,
 ) -> Context<'s> {
 	let n_captures = n_captures as usize;
-	Context(unsafe {
-		s.alloc_slots(n_captures + n_locals, head, |s, i| {
-			(i < n_captures).then(|| capture(s, i))
-		})
-	})
+	Context(s.build_slots(n_captures + n_locals, head, |b, i| {
+		(i < n_captures).then(|| capture(b, i))
+	}))
 }
 
 fn enter_frame<'s>(
@@ -129,20 +128,23 @@ fn enter_frame<'s>(
 	sup_this: OptSupThis<'s>,
 	build: impl FnOnce(&mut Scope<'s>, &LocalsFrame, Context<'s>),
 ) -> Context<'s> {
-	let ctx = unsafe {
-		alloc_context(
-			s,
-			0,
-			usize::from(n_locals),
-			|_| ContextHead {
-				captures: OptMember::unroot(Some(captures)),
-				locals: OptMember::none(),
-				sup_this: HeapOptSupThis::unroot(sup_this),
-				n_captures: 0,
-			},
-			|_, _| unreachable!("packed contexts have no inline captures"),
-		)
-	};
+	let ctx = alloc_context(
+		s,
+		0,
+		usize::from(n_locals),
+		|b| {
+			fresh!(
+				b,
+				ContextHead {
+					captures: b.unroot::<OptMember<Captures>>(Some(captures)),
+					locals: b.unroot::<OptMember<ContextInternal>>(None),
+					sup_this: b.unroot::<HeapOptSupThis>(sup_this),
+					n_captures: b.value(0),
+				}
+			)
+		},
+		|_, _| unreachable!("packed contexts have no inline captures"),
+	);
 	build(
 		s,
 		&LocalsFrame {
@@ -219,18 +221,21 @@ impl<'s> Context<'s> {
 	/// runs against.
 	pub(crate) fn root(s: &mut Scope<'s>, externals: Vec<Thunk<'s>>) -> Self {
 		let mut externals = externals.into_iter();
-		Self(unsafe {
-			s.alloc_slots(
-				externals.len(),
-				|_| ContextHead {
-					captures: OptMember::none(),
-					locals: OptMember::none(),
-					sup_this: HeapOptSupThis::unroot(OptSupThis::new(None)),
-					n_captures: 0,
-				},
-				|_, _| externals.next().map(|t| HeapThunk::unroot(t)),
-			)
-		})
+		Self(s.build_slots(
+			externals.len(),
+			|b| {
+				fresh!(
+					b,
+					ContextHead {
+						captures: b.unroot::<OptMember<Captures>>(None),
+						locals: b.unroot::<OptMember<ContextInternal>>(None),
+						sup_this: b.unroot::<HeapOptSupThis>(OptSupThis::new(None)),
+						n_captures: b.value(0),
+					}
+				)
+			},
+			|b, _| externals.next().map(|t| b.unroot::<HeapThunk>(t)),
+		))
 	}
 
 	pub(crate) fn enter_frame(
@@ -239,20 +244,23 @@ impl<'s> Context<'s> {
 		shape: &ClosureShape,
 		build: impl FnOnce(&mut Scope<'s>, &LocalsFrame, Self),
 	) -> Self {
-		let ctx = unsafe {
-			alloc_context(
-				s,
-				capture_count(&shape.captures),
-				usize::from(shape.n_locals),
-				|_| ContextHead {
-					captures: OptMember::none(),
-					locals: OptMember::none(),
-					sup_this: self.copy_sup_this(),
-					n_captures: capture_count(&shape.captures),
-				},
-				|s, i| self.copy_slot(s, shape.captures[i]),
-			)
-		};
+		let ctx = alloc_context(
+			s,
+			capture_count(&shape.captures),
+			usize::from(shape.n_locals),
+			|b| {
+				fresh!(
+					b,
+					ContextHead {
+						captures: b.unroot::<OptMember<Captures>>(None),
+						locals: b.unroot::<OptMember<ContextInternal>>(None),
+						sup_this: self.copy_sup_this(b),
+						n_captures: b.value(capture_count(&shape.captures)),
+					}
+				)
+			},
+			|b, i| self.copy_slot(b, shape.captures[i]),
+		);
 		build(
 			s,
 			&LocalsFrame {
@@ -285,22 +293,20 @@ impl<'s> Context<'s> {
 		}
 	}
 
-	unsafe fn copy_slot(self, s: &Scope<'s>, src: LSlot) -> HeapThunk {
-		unsafe { self.heap_slot(s, src).copy_unrooted() }
+	fn copy_slot<'w>(self, b: &Builder<'w, 's>, src: LSlot) -> Fresh<'w, HeapThunk> {
+		b.copy(self.heap_slot(b.scope(), src))
 	}
 
-	unsafe fn copy_sup_this(self) -> HeapOptSupThis {
-		unsafe { self.0.head().sup_this.copy_unrooted() }
+	fn copy_sup_this<'w>(self, b: &Builder<'w, 's>) -> Fresh<'w, HeapOptSupThis> {
+		b.copy(&self.0.head().sup_this)
 	}
 
 	fn pack(self, s: &mut Scope<'s>, sources: &[LSlot]) -> Local<'s, Captures> {
-		unsafe {
-			s.alloc_slots(
-				sources.len(),
-				|_| (),
-				|s, i| Some(self.copy_slot(s, sources[i])),
-			)
-		}
+		s.build_slots(
+			sources.len(),
+			|b| b.value(()),
+			|b, i| Some(self.copy_slot(b, sources[i])),
+		)
 	}
 
 	pub(crate) fn enter_using(self, s: &mut Scope<'s>, shape: &ClosureShape) -> Self {
@@ -309,24 +315,27 @@ impl<'s> Context<'s> {
 			// Value never uses captures, thus evaluating it against the parent gives the same result
 			return self;
 		}
-		unsafe {
-			alloc_context(
-				s,
-				capture_count(&shape.captures),
-				0,
-				|_| ContextHead {
-					captures: OptMember::none(),
-					locals: if self.0.head().locals.is_some() {
-						self.0.head().locals.copy_unrooted()
-					} else {
-						OptMember::unroot(Some(self.0))
-					},
-					sup_this: self.copy_sup_this(),
-					n_captures: capture_count(&shape.captures),
-				},
-				|s, i| self.copy_slot(s, shape.captures[i]),
-			)
-		}
+		alloc_context(
+			s,
+			capture_count(&shape.captures),
+			0,
+			|b| {
+				fresh!(
+					b,
+					ContextHead {
+						captures: b.unroot::<OptMember<Captures>>(None),
+						locals: if self.0.head().locals.is_some() {
+							b.copy(&self.0.head().locals)
+						} else {
+							b.unroot::<OptMember<ContextInternal>>(Some(self.0))
+						},
+						sup_this: self.copy_sup_this(b),
+						n_captures: b.value(capture_count(&shape.captures)),
+					}
+				)
+			},
+			|b, i| self.copy_slot(b, shape.captures[i]),
+		)
 	}
 }
 

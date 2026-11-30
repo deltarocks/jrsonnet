@@ -6,7 +6,7 @@ use std::{
 
 use jrsonnet_gc::{
 	GcCell, HeapIStr, IStr, IntoHeap, Local, Member, RawGc, RootClone, Rootable, Rooted, Scope,
-	Trace, Visitor, scope,
+	Trace, scope,
 };
 use jrsonnet_ir::BinaryOpType;
 use jrsonnet_types::ValType;
@@ -36,7 +36,7 @@ pub type ThunkFn<E> = for<'x> fn(&mut Scope<'x>, Rooted<'x, E>) -> Result<LocalV
 pub enum ThunkState<E: Rootable> {
 	Waiting {
 		env: E,
-		#[gc(unsafe_skip)]
+		#[gc(copy)]
 		closure: ThunkFn<E>,
 	},
 	Pending,
@@ -422,6 +422,8 @@ impl Ord for StrValue<'_> {
 }
 
 /// Represents any valid Jsonnet value.
+#[derive(Trace)]
+#[gc(trace_only, drop = deferred)]
 pub enum HeapVal {
 	/// Represents a Jsonnet boolean.
 	Bool(bool),
@@ -458,22 +460,6 @@ pub enum LocalVal<'s> {
 	Arr(LocalArr<'s>),
 	Obj(LocalObj<'s>),
 	Func(LocalFunc<'s>),
-}
-
-unsafe impl Trace for HeapVal {
-	fn trace(&self, visitor: &mut Visitor<'_>) {
-		match self {
-			Self::Bool(_) | Self::Null | Self::Num(_) | Self::FuncStatic(_) => {}
-			Self::Str(v) => v.trace(visitor),
-			Self::StrTree(v) => v.trace(visitor),
-			#[cfg(feature = "exp-bigint")]
-			Self::BigInt(v) => v.trace(visitor),
-			Self::Arr(v) => v.trace(visitor),
-			Self::Obj(v) => v.trace(visitor),
-			Self::Func(v) => v.trace(visitor),
-			Self::FuncBuiltin(v) => v.trace(visitor),
-		}
-	}
 }
 
 unsafe impl Rootable for HeapVal {
@@ -564,7 +550,7 @@ impl<'r> IntoHeap<'r> for LocalVal<'r> {
 #[cfg(feature = "exp-bigint")]
 #[derive(Trace, Debug)]
 #[gc(drop = deferred)]
-pub struct BigIntBox(#[gc(unsafe_skip)] pub num_bigint::BigInt);
+pub struct BigIntBox(#[gc(leaf)] pub num_bigint::BigInt);
 
 #[cfg(target_pointer_width = "64")]
 static_assertions::assert_eq_size!(LocalVal<'static>, [u8; 24]);
@@ -577,7 +563,7 @@ static_assertions::assert_eq_size!(crate::ctx::ContextHead, [u8; 40]);
 #[cfg(target_pointer_width = "64")]
 static_assertions::assert_eq_size!(crate::function::FuncDesc, [u8; 56]);
 #[cfg(target_pointer_width = "64")]
-static_assertions::assert_eq_size!(crate::obj::StaticShapeOopObject, [u8; 40]);
+static_assertions::assert_eq_size!(crate::obj::StaticShapeOopObject, [u8; 32]);
 #[cfg(target_pointer_width = "64")]
 static_assertions::assert_eq_size!(crate::obj::OopObject, [u8; 40]);
 

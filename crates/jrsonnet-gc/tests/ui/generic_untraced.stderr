@@ -26,7 +26,6 @@ note: required by a bound in `WrapRooted`
  5 | #[derive(Trace)]
    |          ^^^^^ required by this bound in `WrapRooted`
  6 | struct Wrap<T> {
-   |        ---- required by a bound in this struct
    = note: this error originates in the derive macro `Trace` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: `Plain` is not a gc type
@@ -87,4 +86,5 @@ note: required for `WrapRooted<'_, Plain>` to implement `IntoHeap<'_>`
    |          ----- type parameter would need to implement `IntoHeap<'_>`
  6 | struct Wrap<T> {
    |        ^^^^^^^
-   = help: consider manually implementing `IntoHeap<'_>` to avoid undesired bounds
+   = help: consider manually implementing `IntoHeap<'_>` to avoid undesired bounds caused by "imperfect derives"
+   = note: to learn more, visit <https://github.com/rust-lang/rust/issues/26925>

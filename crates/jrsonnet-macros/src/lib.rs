@@ -618,3 +618,53 @@ pub fn format_istr(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 	let input = parse_macro_input!(input as FormatInput);
 	input.expand().into()
 }
+
+struct ThunkInput {
+	scope: Expr,
+	closure: syn::ExprClosure,
+}
+
+impl Parse for ThunkInput {
+	fn parse(input: ParseStream) -> Result<Self> {
+		let scope = input.parse()?;
+		input.parse::<Token![,]>()?;
+		let closure = input.parse()?;
+		Ok(Self { scope, closure })
+	}
+}
+
+/// Create `Thunk` value using closure syntax.
+///
+/// ```ignore
+/// Thunk!(s, move |s| evaluate(s, ctx, expr))
+/// ```
+#[proc_macro]
+#[allow(non_snake_case)]
+pub fn Thunk(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+	let ThunkInput { scope, closure } = parse_macro_input!(input as ThunkInput);
+	if closure.capture.is_none() {
+		return Error::new(
+			closure.span(),
+			"Thunk! needs to be called with move closure",
+		)
+		.to_compile_error()
+		.into();
+	}
+	if closure.inputs.len() != 1 {
+		return Error::new(
+			closure.inputs.span(),
+			"Thunk! closure takes the scope as its only argument",
+		)
+		.to_compile_error()
+		.into();
+	}
+	let (env, mut closure, _) = syn_dissect_closure::split_env(closure);
+	closure.capture = None;
+	let mut inputs = closure.inputs.into_iter().collect::<Vec<_>>();
+	inputs.rotate_left(1);
+	closure.inputs = inputs.into_iter().collect();
+	quote! {
+		::jrsonnet_evaluator::Thunk::memoized(#scope, #env, #closure)
+	}
+	.into()
+}
