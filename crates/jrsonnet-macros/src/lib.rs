@@ -4,15 +4,17 @@
 use std::string::String;
 
 use proc_macro2::TokenStream;
-use quote::{quote, quote_spanned};
+use quote::{ToTokens, quote, quote_spanned};
 use syn::{
-	Attribute, DeriveInput, Error, Expr, ExprClosure, FnArg, GenericArgument, Ident, ItemFn,
-	LitStr, Meta, Pat, Path, PathArguments, Result, ReturnType, Token, Type, parenthesized,
+	Attribute, Block, DeriveInput, Error, Expr, ExprClosure, FnArg, GenericArgument, Ident, Item,
+	ItemFn, LitStr, Meta, Pat, Path, PathArguments, Result, ReturnType, Stmt, Token, Type,
+	parenthesized,
 	parse::{Parse, ParseStream},
-	parse_macro_input,
+	parse_macro_input, parse_quote,
 	punctuated::Punctuated,
 	spanned::Spanned,
 	token::Comma,
+	visit_mut::{self, VisitMut},
 };
 
 use self::typed::{derive_from_untyped_inner, derive_into_untyped_inner, derive_typed_inner};
@@ -581,6 +583,25 @@ pub fn format_istr(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 	input.expand().into()
 }
 
+/// Sorts blocks made only of `use` statements, such as the ones `split_env` inserts to
+/// assert that an identifier is not captured. Their order has no meaning.
+struct SortUseStatements;
+impl VisitMut for SortUseStatements {
+	fn visit_block_mut(&mut self, block: &mut Block) {
+		if block.stmts.len() > 1
+			&& block
+				.stmts
+				.iter()
+				.all(|stmt| matches!(stmt, Stmt::Item(Item::Use(_))))
+		{
+			block
+				.stmts
+				.sort_by_cached_key(|stmt| stmt.to_token_stream().to_string());
+		}
+		visit_mut::visit_block_mut(self, block);
+	}
+}
+
 /// Create `Thunk` value using closure syntax.
 ///
 /// ```jsonnet
@@ -598,7 +619,13 @@ pub fn Thunk(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
 		}}
 	});
 
-	let (env, closure, args) = syn_dissect_closure::split_env(input);
+	let (_, mut closure, mut args) = syn_dissect_closure::split_env(input);
+	// `split_env` collects identifiers in `HashSet`s, whose iteration order differs between
+	// compiler invocations. Normalize its output so that the expansion is reproducible.
+	args.sort_by_cached_key(ToString::to_string);
+	closure.inputs[0] = parse_quote!((#(#args,)*));
+	SortUseStatements.visit_expr_closure_mut(&mut closure);
+	let env = quote!((#(#args,)*));
 
 	let trace_check = args.iter().map(|el| {
 		let span = el.span();
