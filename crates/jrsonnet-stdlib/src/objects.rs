@@ -157,18 +157,33 @@ pub fn builtin_object_keys_values_all<'s>(
 }
 
 #[builtin]
-pub fn builtin_object_has_ex(s: &Scope<'_>, obj: LocalObj<'_>, fname: IStr, hidden: bool) -> bool {
-	obj.has_field_ex(s, fname, hidden)
+pub fn builtin_object_has_ex(
+	s: &Scope<'_>,
+	obj: LocalObj<'_>,
+	fname: jrsonnet_evaluator::val::StrValue<'_>,
+	hidden: bool,
+) -> bool {
+	fname
+		.lookup()
+		.is_some_and(|f| obj.has_field_ex(s, f, hidden))
 }
 
 #[builtin]
-pub fn builtin_object_has(s: &Scope<'_>, o: LocalObj<'_>, f: IStr) -> bool {
-	o.has_field(s, f)
+pub fn builtin_object_has(
+	s: &Scope<'_>,
+	o: LocalObj<'_>,
+	f: jrsonnet_evaluator::val::StrValue<'_>,
+) -> bool {
+	f.lookup().is_some_and(|f| o.has_field(s, f))
 }
 
 #[builtin]
-pub fn builtin_object_has_all(s: &Scope<'_>, o: LocalObj<'_>, f: IStr) -> bool {
-	o.has_field_include_hidden(s, f)
+pub fn builtin_object_has_all(
+	s: &Scope<'_>,
+	o: LocalObj<'_>,
+	f: jrsonnet_evaluator::val::StrValue<'_>,
+) -> bool {
+	f.lookup().is_some_and(|f| o.has_field_include_hidden(s, f))
 }
 
 #[builtin]

@@ -116,7 +116,9 @@ pub use gcbox::{DynCoerce, DynPointee, DynVTable, GcPointee, RawGc};
 pub use global::Global;
 pub use hashbrown::Equivalent;
 pub use heap::{Config, Heap, HeapError, Stats};
-pub use istr::{HeapIBytes, HeapIStr, IBytes, IStr, intern_bytes, intern_str};
+pub use istr::{
+	HeapIBytes, HeapIStr, HeapLStr, IBytes, IStr, LStr, intern_bytes, intern_str, lookup_str,
+};
 pub use jrsonnet_gc_derive::{Leaf, Trace};
 pub use map::{GcCellMap, GcMap};
 pub use member::{Member, OptMember};

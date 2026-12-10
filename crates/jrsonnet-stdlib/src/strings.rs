@@ -15,8 +15,12 @@ pub const fn builtin_codepoint(str: char) -> u32 {
 }
 
 #[builtin]
-pub fn builtin_substr(str: IStr, from: usize, len: usize) -> String {
-	str.chars().skip(from).take(len).collect()
+pub fn builtin_substr(
+	str: jrsonnet_evaluator::val::StrValue<'_>,
+	from: usize,
+	len: usize,
+) -> String {
+	str.cow_str().chars().skip(from).take(len).collect()
 }
 
 #[builtin]

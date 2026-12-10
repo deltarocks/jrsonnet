@@ -16,7 +16,7 @@ use std::{
 
 use jrsonnet_gc::{
 	GcCell, GcCellMap, GcCellVec, GcMap, GcOnceCell, GcSlice, Global, Heap, HeapError, HeapIStr,
-	HeapProj, IStr, Leaf, Local, Member, Proj, RootClone, Scope, Trace, fresh, scope,
+	HeapLStr, HeapProj, IStr, LStr, Leaf, Local, Member, Proj, RootClone, Scope, Trace, fresh, scope,
 };
 
 #[derive(Trace)]
@@ -1131,6 +1131,137 @@ pub fn strings(heap: &mut Heap) {
 	assert_eq!(heap.stats().strings, before);
 }
 
+#[derive(Trace)]
+#[gc(drop = deferred)]
+pub struct LooseNamed {
+	pub name: HeapLStr,
+	pub alias: GcCell<Option<HeapLStr>>,
+}
+
+pub fn loose_strings(heap: &mut Heap) {
+	let before = heap.stats().strings;
+	heap.scope(|s| {
+		let named = {
+			scope!(let c, s, escapable);
+			let named = c.alloc(LooseNamedRooted {
+				name: LStr::new("loose-heap-only-name"),
+				alias: None,
+			});
+			c.escape::<Member<LooseNamed>>(named)
+		};
+		s.collect();
+		assert_eq!(&*named.name, "loose-heap-only-name");
+		for i in 0..200 {
+			{
+				scope!(let c, s);
+				let _ = &c;
+				named.alias.set(Some(LStr::new(&format!("loose-alias-{i}"))));
+			}
+			scope!(let c, s);
+			for j in 0..8 {
+				c.alloc(ArrRooted {
+					items: vec![StackValRooted::Num(f64::from(j))],
+				});
+			}
+		}
+		assert_eq!(named.alias.get(s).as_deref(), Some("loose-alias-199"));
+		assert_eq!(heap_strings(s), before);
+
+		let miss = LStr::new("loose-never-interned");
+		assert!(miss.lookup().is_none());
+		assert_eq!(heap_strings(s), before);
+
+		let own = named.alias.get(s).expect("set");
+		let interned = own.intern();
+		assert_eq!(heap_strings(s), before + 1);
+		assert_eq!(interned.as_str().as_ptr(), own.as_str().as_ptr());
+		assert_eq!(own.intern(), interned);
+		assert_eq!(own.lookup().as_ref(), Some(&interned));
+		assert_eq!(IStr::from("loose-alias-199"), interned);
+		drop((own, interned));
+
+		let canon = IStr::from("loose-duplicate");
+		let dup = LStr::new("loose-duplicate");
+		assert_eq!(dup.lookup().as_ref(), Some(&canon));
+		assert_eq!(dup.intern(), canon);
+		assert_ne!(dup.as_str().as_ptr(), canon.as_str().as_ptr());
+		named.alias.set(Some(dup));
+		drop(canon);
+		s.collect();
+		let dup = named.alias.get(s).expect("set");
+		assert_eq!(dup.intern().as_str(), "loose-duplicate");
+		drop(dup);
+
+		s.collect();
+		assert_eq!(&*named.name, "loose-heap-only-name");
+	});
+	heap.collect();
+	assert_empty(heap);
+	assert_eq!(heap.stats().strings, before);
+}
+
+fn heap_strings(_: &Scope<'_>) -> usize {
+	jrsonnet_gc::stats().expect("heap").strings
+}
+
+thread_local! {
+	static UNROOTS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn count_unroot(_: &Tracked<'_>) {
+	UNROOTS.set(UNROOTS.get() + 1);
+}
+
+#[derive(Trace)]
+#[gc(rooted_derive(Clone, Copy), unsafe_on_unroot = count_unroot)]
+pub struct HeapTracked(Member<Arr>);
+
+#[derive(Trace)]
+#[gc(drop = deferred)]
+pub struct TrackedHolder {
+	pub direct: HeapTracked,
+	pub opt: Option<HeapTracked>,
+	pub cell: GcCell<Option<HeapTracked>>,
+	pub list: GcCellVec<HeapTracked>,
+}
+
+pub fn unroot_hook(heap: &mut Heap) {
+	heap.scope(|s| {
+		UNROOTS.set(0);
+		let arr = s.alloc(ArrRooted {
+			items: vec![StackValRooted::Num(7.0)],
+		});
+		let t = Tracked(arr);
+		assert_eq!(UNROOTS.get(), 0);
+		let holder = s.alloc(TrackedHolderRooted {
+			direct: t,
+			opt: Some(t),
+			cell: None,
+			list: vec![t, t],
+		});
+		assert_eq!(UNROOTS.get(), 4);
+		holder.cell.set(Some(t));
+		assert_eq!(UNROOTS.get(), 5);
+		holder.list.push(t);
+		assert_eq!(UNROOTS.get(), 6);
+		let slots = unsafe { s.alloc_slots::<Unit, HeapTracked>(2, |_| Unit, |_, _| None) };
+		slots.set(0, t).expect("unset");
+		assert_eq!(UNROOTS.get(), 7);
+
+		let rooted = holder.direct.root(s);
+		let _ = holder.cell.get(s);
+		let _ = slots.get_rooted(0, s);
+		let _ = unsafe { holder.direct.copy_unrooted() };
+		assert_eq!(UNROOTS.get(), 7);
+
+		s.collect();
+		assert_eq!(arr_num(&rooted.0), 7.0);
+	});
+	heap.collect();
+	assert_empty(heap);
+}
+
 pub const CASES: &[Case] = &[
 	("alloc_and_read", alloc_and_read),
 	("cycle_collected", cycle_collected),
@@ -1155,4 +1286,6 @@ pub const CASES: &[Case] = &[
 	("old_to_young_batch", old_to_young_batch),
 	("inline_slots", inline_slots),
 	("strings", strings),
+	("unroot_hook", unroot_hook),
+	("loose_strings", loose_strings),
 ];

@@ -79,6 +79,8 @@ cases!(
 	old_to_young_batch,
 	inline_slots,
 	strings,
+	unroot_hook,
+	loose_strings,
 );
 
 #[test]
@@ -128,5 +130,5 @@ fn unrooted_objects_move() {
 
 #[test]
 fn all_cases_listed() {
-	assert_eq!(common::CASES.len(), 23);
+	assert_eq!(common::CASES.len(), 25);
 }

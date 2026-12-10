@@ -30,6 +30,11 @@ use syn::{
 /// - `#[gc(rooted = Name)]` - name of the rooted mirror.
 /// - `#[gc(rooted_derive(Clone, ...))]` - derives for the rooted mirror.
 /// - `#[gc(unsafe_drop)]` - allow the type to implement `Drop`.
+/// - `#[gc(unsafe_on_unroot = path)]` - call `path(&rooted)` every time a
+///   rooted value of the type is converted to the heap form, i.e. is about to
+///   be stored in the heap. Not called when the heap form is copied or rooted.
+///   The function is called in the middle of a heap write: it should not
+///   allocate in the heap, run the garbage collection, or enter a scope.
 /// - `#[gc(crate = path)]` - path to the `jrsonnet_gc` crate.
 ///
 /// # Field attributes
@@ -207,6 +212,7 @@ struct TypeAttrs {
 	leaf: bool,
 	unsafe_drop: bool,
 	no_root: bool,
+	unsafe_on_unroot: Option<Path>,
 	trace_only: bool,
 	non_moving: bool,
 	rooted: Option<Ident>,
@@ -226,6 +232,8 @@ fn parse_type_attrs(attrs: &[Attribute]) -> Result<TypeAttrs> {
 				out.unsafe_drop = true;
 			} else if meta.path.is_ident("no_root") {
 				out.no_root = true;
+			} else if meta.path.is_ident("unsafe_on_unroot") {
+				out.unsafe_on_unroot = Some(meta.value()?.parse()?);
 			} else if meta.path.is_ident("trace_only") {
 				out.trace_only = true;
 			} else if meta.path.is_ident("non_moving") {
@@ -448,6 +456,7 @@ impl Ctx {
 						true,
 					),
 					("HeapIStr", []) => (quote! { #krate::IStr }, true),
+					("HeapLStr", []) => (quote! { #krate::LStr }, true),
 					("HeapIBytes", []) => (quote! { #krate::IBytes }, true),
 					("GcCell", [inner]) => self.map_ty(inner),
 					("GcOnceCell", [inner]) => {
@@ -628,6 +637,12 @@ fn add_bound(generics: &Generics, bound: &TokenStream) -> Generics {
 #[allow(clippy::too_many_lines)]
 fn derive(input: &DeriveInput) -> Result<TokenStream> {
 	let attrs = parse_type_attrs(&input.attrs)?;
+	if let (true, Some(hook)) = (attrs.trace_only, &attrs.unsafe_on_unroot) {
+		return Err(Error::new_spanned(
+			hook,
+			"`trace_only` types have no generated `unroot` to hook",
+		));
+	}
 	for p in &input.generics.params {
 		if let GenericParam::Lifetime(l) = p {
 			return Err(Error::new_spanned(
@@ -1014,12 +1029,17 @@ fn derive(input: &DeriveInput) -> Result<TokenStream> {
 		quote! { Self }
 	};
 
+	let on_unroot = attrs
+		.unsafe_on_unroot
+		.as_ref()
+		.map(|hook| quote! { #hook(&__rooted); });
 	let rootable_impl = quote! {
 		#[allow(clippy::trait_duplication_in_bounds)]
 		unsafe impl #r_impl #krate::Rootable for #self_ty #r_where {
 			type Rooted<#lt> = #rooted_assoc;
 			#[inline]
 			unsafe fn unroot(__rooted: Self::Rooted<'_>) -> Self {
+				#on_unroot
 				#unroot_body
 			}
 			#[inline]

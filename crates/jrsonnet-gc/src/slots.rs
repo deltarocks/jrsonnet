@@ -224,6 +224,25 @@ impl<H: Trace, T: Rootable> InlineSlots<H, T> {
 	}
 }
 
+impl<H: Trace, T: Rootable> InlineSlots<H, T> {
+	/// Sets the slot value, overwriting the value already set.
+	///
+	/// # Safety
+	///
+	/// No reference returned by [`get`](Self::get) for this slot should be
+	/// alive.
+	///
+	/// # Panics
+	///
+	/// If `idx` is out of bounds.
+	pub unsafe fn replace(&self, idx: usize, value: T::Rooted<'_>) {
+		let slot = &self.slots[idx];
+		let value = unsafe { T::unroot(value) };
+		unsafe { *slot.get() = Some(value) };
+		self.written_at(idx);
+	}
+}
+
 impl<H, T: RootClone> InlineSlots<H, T> {
 	/// Copies the slot value out, rooting it in `scope`, `None` if the slot
 	/// is not set yet.

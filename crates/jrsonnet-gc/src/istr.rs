@@ -24,10 +24,12 @@ use crate::{
 
 const UTF8: u32 = 1;
 const ORPHAN: u32 = 2;
+const LOOSE: u32 = 4;
+const FORWARD: u32 = 8;
 
 #[repr(C)]
 pub(crate) struct StrHeader {
-	hash: u64,
+	hash: Cell<u64>,
 	size: u32,
 	refs: Cell<u32>,
 	flags: Cell<u32>,
@@ -54,9 +56,21 @@ impl StrHeader {
 
 	unsafe fn free(this: NonNull<Self>) {
 		unsafe {
+			let header = this.as_ref();
+			if header.flags.get() & FORWARD != 0 {
+				Self::release(Self::forward_target(this));
+			}
 			let layout = Self::layout((*this.as_ptr()).size as usize);
 			alloc::dealloc(this.as_ptr().cast(), layout);
 		}
+	}
+
+	#[expect(
+		clippy::cast_possible_truncation,
+		reason = "the value is a pointer, stored by promote"
+	)]
+	unsafe fn forward_target(this: NonNull<Self>) -> NonNull<Self> {
+		unsafe { NonNull::new_unchecked(this.as_ref().hash.get() as usize as *mut Self) }
 	}
 
 	unsafe fn retain(this: NonNull<Self>) {
@@ -90,6 +104,8 @@ impl StrHeader {
 pub(crate) struct StrPool {
 	table: HashTable<NonNull<StrHeader>>,
 	young: Vec<NonNull<StrHeader>>,
+	loose_young: Vec<NonNull<StrHeader>>,
+	loose_old: Vec<NonNull<StrHeader>>,
 	allocated: usize,
 }
 
@@ -98,6 +114,8 @@ impl StrPool {
 		Self {
 			table: HashTable::with_capacity(256),
 			young: Vec::new(),
+			loose_young: Vec::new(),
+			loose_old: Vec::new(),
 			allocated: 0,
 		}
 	}
@@ -123,7 +141,7 @@ impl StrPool {
 			.cast::<StrHeader>();
 		unsafe {
 			ptr.write(StrHeader {
-				hash,
+				hash: Cell::new(hash),
 				size,
 				refs: Cell::new(1),
 				flags: Cell::new(if utf8 { UTF8 } else { 0 }),
@@ -136,10 +154,86 @@ impl StrPool {
 			);
 		}
 		self.table
-			.insert_unique(hash, ptr, |p| unsafe { p.as_ref() }.hash);
+			.insert_unique(hash, ptr, |p| unsafe { p.as_ref() }.hash.get());
 		self.young.push(ptr);
 		self.allocated += layout.size();
 		ptr
+	}
+
+	pub(crate) fn alloc_loose(&mut self, bytes: &[u8]) -> NonNull<StrHeader> {
+		let size = u32::try_from(bytes.len()).expect("string larger than 4GB");
+		let layout = StrHeader::layout(bytes.len());
+		let ptr = NonNull::new(unsafe { alloc::alloc(layout) })
+			.unwrap_or_else(|| alloc::handle_alloc_error(layout))
+			.cast::<StrHeader>();
+		unsafe {
+			ptr.write(StrHeader {
+				hash: Cell::new(0),
+				size,
+				refs: Cell::new(1),
+				flags: Cell::new(UTF8 | LOOSE),
+				mark: AtomicU32::new(0),
+			});
+			ptr::copy_nonoverlapping(
+				bytes.as_ptr(),
+				ptr.as_ptr().add(1).cast::<u8>(),
+				bytes.len(),
+			);
+		}
+		self.loose_young.push(ptr);
+		self.allocated += layout.size();
+		ptr
+	}
+
+	pub(crate) fn lookup(&self, bytes: &[u8]) -> Option<NonNull<StrHeader>> {
+		let hash = FxBuildHasher.hash_one(bytes);
+		let found = *self
+			.table
+			.find(hash, |p| unsafe { StrHeader::bytes(*p) } == bytes)?;
+		unsafe { StrHeader::retain(found) };
+		Some(found)
+	}
+
+	pub(crate) fn promote(
+		&mut self,
+		p: NonNull<StrHeader>,
+		insert: bool,
+	) -> Option<NonNull<StrHeader>> {
+		let header = unsafe { p.as_ref() };
+		let flags = header.flags.get();
+		if flags & LOOSE == 0 {
+			unsafe { StrHeader::retain(p) };
+			return Some(p);
+		}
+		if flags & FORWARD != 0 {
+			let c = unsafe { StrHeader::forward_target(p) };
+			unsafe { StrHeader::retain(c) };
+			return Some(c);
+		}
+		let bytes = unsafe { StrHeader::bytes(p) };
+		let hash = FxBuildHasher.hash_one(bytes);
+		if let Some(found) = self
+			.table
+			.find(hash, |q| unsafe { StrHeader::bytes(*q) } == bytes)
+		{
+			let c = *found;
+			unsafe {
+				StrHeader::retain(c);
+				StrHeader::retain(c);
+				header.hash.set(c.as_ptr() as usize as u64);
+			}
+			header.flags.set(flags | FORWARD);
+			return Some(c);
+		}
+		if !insert {
+			return None;
+		}
+		header.hash.set(hash);
+		header.flags.set(flags & !LOOSE);
+		self.table
+			.insert_unique(hash, p, |q| unsafe { q.as_ref() }.hash.get());
+		unsafe { StrHeader::retain(p) };
+		Some(p)
 	}
 
 	pub(crate) fn take_allocated(&mut self) -> usize {
@@ -152,9 +246,33 @@ impl StrPool {
 			header.refs.get() == 0 && header.mark.load(Ordering::Relaxed) != epoch
 		};
 		if minor {
+			for p in mem::take(&mut self.loose_young) {
+				if unsafe { p.as_ref() }.flags.get() & LOOSE == 0 {
+					continue;
+				}
+				if dead(p) {
+					unsafe { StrHeader::free(p) };
+				} else {
+					self.loose_old.push(p);
+				}
+			}
+		} else {
+			self.loose_old.append(&mut self.loose_young);
+			self.loose_old.retain(|p| {
+				if unsafe { p.as_ref() }.flags.get() & LOOSE == 0 {
+					false
+				} else if dead(*p) {
+					unsafe { StrHeader::free(*p) };
+					false
+				} else {
+					true
+				}
+			});
+		}
+		if minor {
 			for p in mem::take(&mut self.young) {
 				if dead(p) {
-					let hash = unsafe { p.as_ref() }.hash;
+					let hash = unsafe { p.as_ref() }.hash.get();
 					if let Ok(entry) = self.table.find_entry(hash, |q| *q == p) {
 						entry.remove();
 					}
@@ -175,6 +293,17 @@ impl StrPool {
 	}
 
 	pub(crate) fn orphan_all(&mut self) {
+		for p in self.loose_young.drain(..).chain(self.loose_old.drain(..)) {
+			let header = unsafe { p.as_ref() };
+			if header.flags.get() & LOOSE == 0 {
+				continue;
+			}
+			if header.refs.get() == 0 {
+				unsafe { StrHeader::free(p) };
+			} else {
+				header.flags.set(header.flags.get() | ORPHAN);
+			}
+		}
 		for p in self.table.drain() {
 			let header = unsafe { p.as_ref() };
 			if header.refs.get() == 0 {
@@ -446,7 +575,178 @@ impl From<&[u8]> for IBytes {
 	}
 }
 
-crate::unsafe_leaf!(IStr, IBytes);
+/// Loose string: a string of the current thread heap, which is not interned
+/// (yet).
+///
+/// Creating it costs an allocation and a copy, with no hashing and no pool
+/// lookup, so it is the cheaper choice for the computed strings which are
+/// unlikely to repeat, or to be used as a key. Unlike [`IStr`], it has no
+/// O(1) comparison or hashing.
+///
+/// It is promoted to the interned string on demand by [`intern`](Self::intern)
+/// and [`lookup`](Self::lookup), and the result is remembered, so the second
+/// promotion of the same string is a flag check.
+///
+/// The handle is reference counted in the same way as [`IStr`], and inside
+/// of the gc objects the string is stored as [`HeapLStr`].
+pub struct LStr(NonNull<StrHeader>);
+
+impl LStr {
+	/// Copies the string to the current thread heap, the heap is created if
+	/// the thread has none yet.
+	///
+	/// # Panics
+	///
+	/// If the heap can't be created, or the thread is exiting.
+	#[must_use]
+	pub fn new(s: &str) -> Self {
+		let heap = thread::current_or_new_heap().expect("no gc heap for strings");
+		Self(unsafe { heap.as_ref() }.alloc_loose(s.as_bytes()))
+	}
+
+	/// The string contents.
+	#[must_use]
+	pub fn as_str(&self) -> &str {
+		self
+	}
+
+	fn orphan(&self) -> bool {
+		unsafe { self.0.as_ref() }.flags.get() & ORPHAN != 0
+	}
+
+	/// Interns the string.
+	///
+	/// If the pool has no equal string, this very allocation becomes the
+	/// interned string, with nothing copied. Otherwise the equal string is
+	/// returned, and remembered for the next call.
+	///
+	/// # Panics
+	///
+	/// Same as [`new`](Self::new).
+	#[must_use]
+	pub fn intern(&self) -> IStr {
+		if self.orphan() {
+			return intern_str(self);
+		}
+		let heap = thread::current_or_new_heap().expect("no gc heap for strings");
+		IStr(
+			unsafe { heap.as_ref() }
+				.promote(self.0, true)
+				.expect("inserted"),
+		)
+	}
+
+	/// Returns the interned string equal to this one, `None` if the pool
+	/// has no such string. Nothing is added to the pool.
+	///
+	/// Every key of a live object is interned, so `None` means that no
+	/// object has a field with this name.
+	///
+	/// # Panics
+	///
+	/// Same as [`new`](Self::new).
+	#[must_use]
+	pub fn lookup(&self) -> Option<IStr> {
+		if self.orphan() {
+			return lookup_str(self);
+		}
+		let heap = thread::current_or_new_heap().expect("no gc heap for strings");
+		unsafe { heap.as_ref() }.promote(self.0, false).map(IStr)
+	}
+}
+
+/// Returns the interned string with the given contents, `None` if the pool
+/// of the current thread heap has no such string. Nothing is added to the
+/// pool.
+///
+/// # Panics
+///
+/// If the heap can't be created, or the thread is exiting.
+#[must_use]
+pub fn lookup_str(s: &str) -> Option<IStr> {
+	let heap = thread::current_or_new_heap().expect("no gc heap for strings");
+	unsafe { heap.as_ref() }.lookup(s.as_bytes()).map(IStr)
+}
+
+impl Clone for LStr {
+	fn clone(&self) -> Self {
+		unsafe { StrHeader::retain(self.0) };
+		Self(self.0)
+	}
+}
+
+impl Drop for LStr {
+	fn drop(&mut self) {
+		unsafe { StrHeader::release(self.0) };
+	}
+}
+
+impl Deref for LStr {
+	type Target = str;
+	fn deref(&self) -> &str {
+		unsafe { str::from_utf8_unchecked(StrHeader::bytes(self.0)) }
+	}
+}
+
+impl fmt::Debug for LStr {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		fmt::Debug::fmt(self.as_str(), f)
+	}
+}
+
+/// Heap form of [`LStr`], for storing loose strings in gc objects, see
+/// [`HeapIStr`].
+#[repr(transparent)]
+pub struct HeapLStr(NonNull<StrHeader>);
+
+unsafe impl Trace for HeapLStr {
+	const DROP: DropKind = DropKind::None;
+	#[inline]
+	fn trace(&self, visitor: &mut Visitor<'_>) {
+		visitor.visit_str(self.0);
+	}
+}
+
+unsafe impl SendDrop for HeapLStr {}
+
+unsafe impl Rootable for HeapLStr {
+	type Rooted<'s> = LStr;
+	#[inline]
+	unsafe fn unroot(rooted: LStr) -> Self {
+		let ptr = rooted.0;
+		drop(rooted);
+		Self(ptr)
+	}
+	#[inline]
+	fn visit_locals(_: &LStr, _: &mut dyn FnMut(RawGc)) {}
+}
+
+impl RootClone for HeapLStr {
+	#[inline]
+	fn root(&self, _: &Scope<'_>) -> LStr {
+		unsafe { StrHeader::retain(self.0) };
+		LStr(self.0)
+	}
+	#[inline]
+	unsafe fn copy_unrooted(&self) -> Self {
+		Self(self.0)
+	}
+}
+
+impl Deref for HeapLStr {
+	type Target = str;
+	fn deref(&self) -> &str {
+		unsafe { str::from_utf8_unchecked(StrHeader::bytes(self.0)) }
+	}
+}
+
+impl fmt::Debug for HeapLStr {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		fmt::Debug::fmt(&**self, f)
+	}
+}
+
+crate::unsafe_leaf!(IStr, IBytes, LStr);
 
 macro_rules! heap_str {
 	($(#[$meta:meta])* $heap:ident, $owned:ident, $target:ty) => {

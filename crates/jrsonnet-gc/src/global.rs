@@ -116,6 +116,14 @@ impl<T: ?Sized + GcPointee> Global<T> {
 		scope.root_raw(self.slab.get(self.idx))
 	}
 
+	/// Same as [`root`](Self::root), but returns `None` instead of panicking.
+	pub fn try_root<'s>(&self, scope: &Scope<'s>) -> Option<Local<'s, T>> {
+		if !self.slab.alive.get() || !Rc::ptr_eq(&self.slab, scope.heap().globals()) {
+			return None;
+		}
+		Some(scope.root_raw(self.slab.get(self.idx)))
+	}
+
 	/// Borrows the object without rooting it in the scope.
 	///
 	/// # Panics

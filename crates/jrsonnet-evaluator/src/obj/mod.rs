@@ -1,5 +1,5 @@
 use std::{
-	cell::Cell,
+	cell::{Cell, RefCell},
 	cmp::Reverse,
 	fmt::{self, Debug},
 	hash::{Hash, Hasher},
@@ -8,8 +8,8 @@ use std::{
 };
 
 use jrsonnet_gc::{
-	Equivalent, GcCellMap, HeapIStr, IStr, InlineSlots, Leaf, Local, Member, OptMember, RootClone,
-	Scope, Trace, fresh, scope,
+	Equivalent, GcCellMap, Global, HeapIStr, IStr, InlineSlots, Leaf, Local, Member, OptMember,
+	RootClone, Scope, Trace, fresh, scope,
 };
 use jrsonnet_ir::SourceSpan;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -363,6 +363,7 @@ fn alloc_obj<'s>(
 
 thread_local! {
 	static IN_ASSERTION: Cell<bool> = Cell::default();
+	static EMPTY_OBJ: RefCell<Option<Global<ObjValueInner>>> = const { RefCell::new(None) };
 }
 fn is_asserting() -> bool {
 	IN_ASSERTION.get()
@@ -975,7 +976,14 @@ impl<'s> LocalObj<'s> {
 		self.0
 	}
 	pub fn empty(s: &mut Scope<'s>) -> Self {
-		alloc_obj(s, &[], false)
+		EMPTY_OBJ.with_borrow_mut(|empty| {
+			if let Some(obj) = empty.as_ref().and_then(|g| g.try_root(s)) {
+				return Self(obj);
+			}
+			let obj = alloc_obj(s, &[], false);
+			*empty = Some(Global::new(s, obj.0));
+			obj
+		})
 	}
 	pub fn builder() -> LocalObjBuilder<'s> {
 		LocalObjBuilder::new()
@@ -1099,11 +1107,12 @@ impl<'s> LocalObj<'s> {
 	}
 
 	fn get_idx(self, s: &mut Scope<'s>, key: IStr, core: CoreIdx) -> Result<Option<LocalVal<'s>>> {
-		if let Some(read) = self.inner().bound_field(s, &key, core).map(|t| t.read(s)) {
-			self.run_assertions(s)?;
-			return read.finish(s).map(Some);
+		if self.0.is_empty() {
+			return Ok(None);
 		}
-		let missing = {
+		let missing = if self.0.value_cache.is_empty() {
+			true
+		} else {
 			let cached = self.0.value_cache.get_ref(&CacheQuery { name: &key, core });
 			match cached.as_deref() {
 				Some(HeapCacheValue::Cached(v)) => return v.root(s).map_err(|e| e.0.clone()),
@@ -1122,9 +1131,13 @@ impl<'s> LocalObj<'s> {
 			}
 		};
 		if missing {
+			if let Some(read) = self.inner().bound_field(s, &key, core).map(|t| t.read(s)) {
+				self.run_assertions(s)?;
+				return read.finish(s).map(Some);
+			}
 			// Should not default to is_asserting(), as evaluation of this field may trigger the other object
 			// assertions which would hit the same field again.
-			self.0.value_cache.insert(
+			self.0.value_cache.insert_unique(
 				CacheKeyRooted {
 					name: key.clone(),
 					core,

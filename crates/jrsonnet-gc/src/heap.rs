@@ -462,6 +462,26 @@ impl HeapInner {
 		ptr
 	}
 
+	pub(crate) fn alloc_loose(&self, bytes: &[u8]) -> NonNull<StrHeader> {
+		let pool = unsafe { &mut *self.strings.get() };
+		let ptr = pool.alloc_loose(bytes);
+		let allocated = pool.take_allocated();
+		self.backend().note_alloc(allocated);
+		ptr
+	}
+
+	pub(crate) fn promote(
+		&self,
+		p: NonNull<StrHeader>,
+		insert: bool,
+	) -> Option<NonNull<StrHeader>> {
+		unsafe { &mut *self.strings.get() }.promote(p, insert)
+	}
+
+	pub(crate) fn lookup(&self, bytes: &[u8]) -> Option<NonNull<StrHeader>> {
+		unsafe { &*self.strings.get() }.lookup(bytes)
+	}
+
 	pub(crate) fn begin_str_epoch(&self) -> u32 {
 		self.str_epoch.fetch_add(1, Ordering::AcqRel) + 1
 	}

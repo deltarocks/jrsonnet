@@ -259,6 +259,28 @@ where
 		self.written_at(index, resized);
 	}
 
+	/// Inserts an entry without checking if the key is already present.
+	///
+	/// The map should not contain the key, otherwise it ends up with a
+	/// duplicate entry, and which one of them is returned by the lookups is
+	/// not specified.
+	pub fn insert_unique(&self, key: K::Rooted<'_>, value: V::Rooted<'_>) {
+		const { assert_no_cells::<V>() };
+		let key = unsafe { K::unroot(key) };
+		let value = unsafe { V::unroot(value) };
+		let hash = self.hasher.hash_one(&key);
+		let (index, resized) = {
+			let _guard = ExclusiveGuard::new(&self.borrows);
+			let table = unsafe { &mut *self.table.get() };
+			debug_assert!(table.find(hash, |e| e.0 == key).is_none());
+			let buckets = table.num_buckets();
+			let entry = table.insert_unique(hash, (key, value), |e| self.hasher.hash_one(&e.0));
+			let index = entry.bucket_index();
+			(index, table.num_buckets() != buckets)
+		};
+		self.written_at(index, resized);
+	}
+
 	fn written_at(&self, index: usize, resized: bool) {
 		#[allow(clippy::cast_possible_truncation)]
 		let index = index as u32;

@@ -5,8 +5,8 @@ use std::{
 };
 
 use jrsonnet_gc::{
-	GcCell, HeapIStr, IStr, IntoHeap, Local, Member, RawGc, RootClone, Rootable, Rooted, Scope,
-	Trace, scope,
+	GcCell, HeapIStr, HeapLStr, IStr, IntoHeap, LStr, Local, Member, RawGc, RootClone, Rootable,
+	Rooted, Scope, Trace, scope,
 };
 use jrsonnet_ir::BinaryOpType;
 use jrsonnet_types::ValType;
@@ -294,6 +294,7 @@ impl<'s> IndexableVal<'s> {
 #[gc(rooted_derive(Clone, Debug))]
 pub enum HeapStrValue {
 	Flat(HeapIStr),
+	Loose(HeapLStr),
 	Tree(Member<StrTree>),
 }
 
@@ -317,6 +318,7 @@ impl HeapStrValue {
 	fn chunks(&self, c: &mut impl FnMut(&str)) {
 		match self {
 			Self::Flat(f) => c(f),
+			Self::Loose(f) => c(f),
 			Self::Tree(t) => {
 				let t = t.pinned();
 				t.a.chunks(c);
@@ -336,7 +338,7 @@ impl<'s> StrValue<'s> {
 		} else if b.is_empty() {
 			a
 		} else if a.len() + b.len() < STRING_EXTEND_THRESHOLD {
-			Self::Flat(format!("{a}{b}").into())
+			format!("{a}{b}").into()
 		} else {
 			let len = a.len() + b.len();
 			Self::Tree(s.alloc(StrTreeRooted { a, b, len }))
@@ -345,6 +347,7 @@ impl<'s> StrValue<'s> {
 	pub fn chunks(&self, c: &mut impl FnMut(&str)) {
 		match self {
 			StrValue::Flat(f) => c(f),
+			StrValue::Loose(f) => c(f),
 			StrValue::Tree(t) => {
 				t.a.chunks(c);
 				t.b.chunks(c);
@@ -358,6 +361,7 @@ impl<'s> StrValue<'s> {
 	pub fn into_flat(&self) -> IStr {
 		match self {
 			Self::Flat(f) => f.clone(),
+			Self::Loose(f) => f.intern(),
 			Self::Tree(_) => {
 				let mut buf = String::with_capacity(self.len());
 				Self::into_flat_in(self, &mut buf);
@@ -368,23 +372,58 @@ impl<'s> StrValue<'s> {
 	pub fn len(&self) -> usize {
 		match self {
 			Self::Flat(v) => v.len(),
+			Self::Loose(v) => v.len(),
 			Self::Tree(t) => t.len,
 		}
 	}
 	pub fn is_empty(&self) -> bool {
 		match self {
 			Self::Flat(v) => v.is_empty(),
+			Self::Loose(v) => v.is_empty(),
 			// Can't create non-flat empty string
 			Self::Tree(_) => false,
 		}
 	}
 }
-impl<T> From<T> for StrValue<'_>
-where
-	IStr: From<T>,
-{
-	fn from(value: T) -> Self {
+impl From<IStr> for StrValue<'_> {
+	fn from(value: IStr) -> Self {
+		Self::Flat(value)
+	}
+}
+impl From<&str> for StrValue<'_> {
+	fn from(value: &str) -> Self {
 		Self::Flat(IStr::from(value))
+	}
+}
+impl From<String> for StrValue<'_> {
+	fn from(value: String) -> Self {
+		Self::Loose(LStr::new(&value))
+	}
+}
+impl StrValue<'_> {
+	fn flat_str(&self) -> Option<&str> {
+		match self {
+			Self::Flat(f) => Some(f),
+			Self::Loose(f) => Some(f),
+			Self::Tree(_) => None,
+		}
+	}
+	pub fn lookup(&self) -> Option<IStr> {
+		match self {
+			Self::Flat(f) => Some(f.clone()),
+			Self::Loose(f) => f.lookup(),
+			Self::Tree(_) => jrsonnet_gc::lookup_str(&self.cow_str()),
+		}
+	}
+	pub fn cow_str(&self) -> std::borrow::Cow<'_, str> {
+		self.flat_str().map_or_else(
+			|| {
+				let mut buf = String::new();
+				self.into_flat_in(&mut buf);
+				buf.into()
+			},
+			Into::into,
+		)
 	}
 }
 impl Display for StrValue<'_> {
@@ -402,9 +441,10 @@ impl PartialEq for StrValue<'_> {
 	// False positive, into_flat returns not StrValue, but IStr, thus no infinite recursion here.
 	#[allow(clippy::unconditional_recursion)]
 	fn eq(&self, other: &Self) -> bool {
-		let a = self.clone().into_flat();
-		let b = other.clone().into_flat();
-		a == b
+		if let (Self::Flat(a), Self::Flat(b)) = (self, other) {
+			return a == b;
+		}
+		self.len() == other.len() && self.cow_str() == other.cow_str()
 	}
 }
 impl Eq for StrValue<'_> {}
@@ -415,9 +455,7 @@ impl PartialOrd for StrValue<'_> {
 }
 impl Ord for StrValue<'_> {
 	fn cmp(&self, other: &Self) -> Ordering {
-		let a = self.clone().into_flat();
-		let b = other.clone().into_flat();
-		a.cmp(&b)
+		self.cow_str().cmp(&other.cow_str())
 	}
 }
 
@@ -431,6 +469,7 @@ pub enum HeapVal {
 	Null,
 	/// Represents a Jsonnet string.
 	Str(HeapIStr),
+	StrLoose(HeapLStr),
 	StrTree(Member<StrTree>),
 	/// Represents a Jsonnet number.
 	/// Should be finite, and not NaN
@@ -450,6 +489,9 @@ pub enum HeapVal {
 }
 
 #[derive(Clone, Debug)]
+// With the default 1-byte tag the value is written to the stack in 1/4/8-byte pieces and read back with
+// loads of other widths, which defeats store-to-load forwarding: every such copy stalls
+#[repr(usize)]
 pub enum LocalVal<'s> {
 	Bool(bool),
 	Null,
@@ -471,6 +513,7 @@ unsafe impl Rootable for HeapVal {
 				LocalVal::Bool(v) => Self::Bool(v),
 				LocalVal::Null => Self::Null,
 				LocalVal::Str(StrValue::Flat(v)) => Self::Str(HeapIStr::unroot(v)),
+				LocalVal::Str(StrValue::Loose(v)) => Self::StrLoose(HeapLStr::unroot(v)),
 				LocalVal::Str(StrValue::Tree(v)) => Self::StrTree(Member::unroot(v)),
 				LocalVal::Num(v) => Self::Num(v),
 				#[cfg(feature = "exp-bigint")]
@@ -507,6 +550,7 @@ impl RootClone for HeapVal {
 			Self::Bool(v) => LocalVal::Bool(*v),
 			Self::Null => LocalVal::Null,
 			Self::Str(v) => LocalVal::Str(StrValue::Flat(v.root(scope))),
+			Self::StrLoose(v) => LocalVal::Str(StrValue::Loose(v.root(scope))),
 			Self::StrTree(v) => LocalVal::Str(StrValue::Tree(v.root(scope))),
 			Self::Num(v) => LocalVal::Num(*v),
 			#[cfg(feature = "exp-bigint")]
@@ -525,6 +569,7 @@ impl RootClone for HeapVal {
 				Self::Bool(v) => Self::Bool(*v),
 				Self::Null => Self::Null,
 				Self::Str(v) => Self::Str(v.copy_unrooted()),
+				Self::StrLoose(v) => Self::StrLoose(v.copy_unrooted()),
 				Self::StrTree(v) => Self::StrTree(v.copy_unrooted()),
 				Self::Num(v) => Self::Num(*v),
 				#[cfg(feature = "exp-bigint")]
@@ -826,5 +871,10 @@ pub fn equals<'s>(s: &mut Scope<'s>, val_a: &LocalVal<'s>, val_b: &LocalVal<'s>)
 			Ok(true)
 		}
 		(a, b) => Ok(primitive_equals(a, b)?),
+	}
+}
+impl From<char> for StrValue<'_> {
+	fn from(value: char) -> Self {
+		Self::Flat(IStr::from(value))
 	}
 }

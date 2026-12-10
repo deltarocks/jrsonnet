@@ -280,7 +280,7 @@ fn evaluate_binary_op_eager<'s>(
 
 		(Str(a), In, Obj(obj)) => {
 			// standalone super obj should not reach this path, because of short-circuit impl
-			Bool(obj.has_field_ex(s, a.clone().into_flat(), true))
+			Bool(a.lookup().is_some_and(|a| obj.has_field_ex(s, a, true)))
 		}
 
 		// Bool X Bool

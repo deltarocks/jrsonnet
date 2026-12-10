@@ -15,11 +15,16 @@ use crate::HeapSettings;
 #[builtin]
 pub fn builtin_length<'s>(
 	s: &Scope<'s>,
-	x: Either![IStr, LocalArr<'s>, LocalObj<'s>, LocalFunc<'s>],
+	x: Either![
+		jrsonnet_evaluator::val::StrValue<'s>,
+		LocalArr<'s>,
+		LocalObj<'s>,
+		LocalFunc<'s>
+	],
 ) -> u32 {
 	use Either4::*;
 	match x {
-		A(x) => u32::try_from(x.chars().count()).expect("4g limit"),
+		A(x) => u32::try_from(x.cow_str().chars().count()).expect("4g limit"),
 		B(x) => x.len32(),
 		C(x) => x.len32(s),
 		D(f) => f.params_len32(),

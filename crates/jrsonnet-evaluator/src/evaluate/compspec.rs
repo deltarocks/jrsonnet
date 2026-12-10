@@ -10,7 +10,7 @@ use super::{
 use crate::{
 	Context, LocalObj, LocalObjBuilder, LocalVal, Result, Thunk,
 	analyze::{
-		ClosureShape, LArrComp, LBind, LCompSpec, LDestruct, LExpr, LFieldMember, LObjComp,
+		ClosureShape, LArrComp, LBind, LCompSpec, LDestruct, LExpr, LFieldMember, LObjComp, LSlot,
 		LocalSlot,
 	},
 	arr::LocalArr,
@@ -189,6 +189,7 @@ pub fn evaluate_arr_comp<'s>(
 			0,
 			out,
 			(&comp.get().value_shape, comp.expr(comp.value)),
+			None,
 		)
 		.is_err()
 		{
@@ -295,6 +296,7 @@ fn evaluate_compspecs_eager<'s>(
 	guaranteed_reserve: usize,
 	out: Local<'s, GcCellVec<HeapVal>>,
 	value: (&ClosureShape, Lir<'s>),
+	env: Option<Context<'s>>,
 ) -> Result<()> {
 	if idx >= specs.len() {
 		out.reserve(guaranteed_reserve);
@@ -304,7 +306,7 @@ fn evaluate_compspecs_eager<'s>(
 		} else if let LExpr::Slot(slot) = value.get() {
 			ctx.slot_value(s, *slot)?
 		} else {
-			let env = ctx.enter_using(s, value_shape);
+			let env = env.unwrap_or_else(|| ctx.enter_using(s, value_shape));
 			evaluate(s, env, value)?
 		};
 		out.push(v);
@@ -313,7 +315,7 @@ fn evaluate_compspecs_eager<'s>(
 	match &specs.get()[idx] {
 		LCompSpec::If(cond) => {
 			if comp_condition(s, ctx, specs.expr(*cond))? {
-				evaluate_compspecs_eager(s, ctx, specs, cached_overs, idx + 1, 0, out, value)?;
+				evaluate_compspecs_eager(s, ctx, specs, cached_overs, idx + 1, 0, out, value, env)?;
 			}
 		}
 		LCompSpec::For {
@@ -327,12 +329,29 @@ fn evaluate_compspecs_eager<'s>(
 			match destruct {
 				LDestruct::Full(slot) => {
 					let packed = ctx.pack_captures_sup_this(s, frame_shape);
+					let mut reuse = true;
+					let shared = packed.enter(s, |_, _, _| {});
+					let shared_env = (idx + 1 == specs.len()
+						&& !value.0.captures.is_empty()
+						&& value
+							.0
+							.captures
+							.iter()
+							.all(|c| matches!(c, LSlot::Capture(_))))
+					.then(|| shared.enter_using(s, value.0));
 					for i in 0..arr.len32() {
 						scope!(let c, s);
 						let item = arr.get32(c, i)?.expect("in bounds");
-						let inner = packed.enter(c, |_, f, _| {
-							f.set(*slot, Thunk::evaluated(item));
-						});
+						reuse = reuse && !shared.escaped();
+						let (inner, env) = if reuse {
+							shared.replace_local(*slot, Thunk::evaluated(item));
+							(shared, shared_env)
+						} else {
+							let inner = packed.enter(c, |_, f, _| {
+								f.set(*slot, Thunk::evaluated(item));
+							});
+							(inner, None)
+						};
 						evaluate_compspecs_eager(
 							c,
 							inner,
@@ -342,6 +361,7 @@ fn evaluate_compspecs_eager<'s>(
 							if i == 0 { inner_reserve } else { 0 },
 							out,
 							value,
+							env,
 						)?;
 					}
 				}

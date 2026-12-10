@@ -733,10 +733,19 @@ impl PickObjectKeyValues {
 	}
 }
 
+mod names {
+	use crate::names;
+
+	names! {
+		key: "key",
+		value: "value",
+	}
+}
+
 fn key_value<'s>(s: &mut Scope<'s>, key: IStr, value: Thunk<'s>) -> LocalVal<'s> {
 	let mut out = LocalObjBuilder::with_capacity(2);
-	out.field("key").value(LocalVal::string(key));
-	out.field("value").thunk(value);
+	out.field(names::key()).value(LocalVal::string(key));
+	out.field(names::value()).thunk(value);
 	LocalVal::Obj(out.build(s))
 }
 

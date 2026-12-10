@@ -130,6 +130,20 @@ impl<T: ?Sized> OptMember<T> {
 }
 
 impl<T: ?Sized + GcPointee> OptMember<T> {
+	/// Borrows the target without rooting it, and without borrowing a scope.
+	///
+	/// For the code which has no scope at hand, like the
+	/// `#[gc(unsafe_on_unroot)]` hooks.
+	///
+	/// # Safety
+	///
+	/// Nothing should allocate in the heap or run the garbage collection for
+	/// as long as the reference is alive.
+	#[inline]
+	pub unsafe fn get_unscoped(&self) -> Option<&T> {
+		self.raw().map(|raw| unsafe { &*T::value_ptr(raw) })
+	}
+
 	/// Borrows the target without rooting it, see [`Member::get`].
 	#[inline]
 	pub fn get<'a>(&'a self, _scope: &'a Scope<'_>) -> Option<&'a T> {

@@ -1,4 +1,7 @@
-use std::fmt::{self, Debug};
+use std::{
+	cell::Cell,
+	fmt::{self, Debug},
+};
 
 use jrsonnet_gc::{
 	Builder, Fresh, IStr, InlineSlots, Local, Member, OptMember, RootClone as _, Scope, Trace,
@@ -14,8 +17,18 @@ use crate::{
 };
 
 #[derive(Trace)]
-#[gc(rooted_derive(Clone, Copy))]
+#[gc(rooted_derive(Clone, Copy), unsafe_on_unroot = mark_escaped)]
 pub struct HeapContext(Member<ContextInternal>);
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn mark_escaped(ctx: &Context<'_>) {
+	let head = ctx.0.head();
+	head.escaped.set(true);
+	if let Some(owner) = unsafe { head.locals.get_unscoped() } {
+		owner.head().escaped.set(true);
+	}
+}
 
 impl Debug for Context<'_> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -43,6 +56,8 @@ pub struct ContextHead {
 	locals: OptMember<ContextInternal>,
 	sup_this: HeapOptSupThis,
 	n_captures: u32,
+	#[gc(leaf)]
+	escaped: Cell<bool>,
 }
 
 /// Letrec/function/object/for frames - slots are filled during frame setup
@@ -140,6 +155,7 @@ fn enter_frame<'s>(
 					locals: b.unroot::<OptMember<ContextInternal>>(None),
 					sup_this: b.unroot::<HeapOptSupThis>(sup_this),
 					n_captures: b.value(0),
+					escaped: b.value(Cell::new(false)),
 				}
 			)
 		},
@@ -156,6 +172,13 @@ fn enter_frame<'s>(
 }
 
 impl<'s> Context<'s> {
+	pub(crate) fn escaped(self) -> bool {
+		self.0.head().escaped.get()
+	}
+	pub(crate) fn replace_local(self, slot: LocalSlot, value: Thunk<'_>) {
+		let base = self.0.head().n_captures as usize;
+		unsafe { self.0.replace(base + slot.0 as usize, value) };
+	}
 	#[inline]
 	pub fn slot(self, s: &Scope<'s>, slot: LSlot) -> Thunk<'s> {
 		match slot {
@@ -231,6 +254,7 @@ impl<'s> Context<'s> {
 						locals: b.unroot::<OptMember<ContextInternal>>(None),
 						sup_this: b.unroot::<HeapOptSupThis>(OptSupThis::new(None)),
 						n_captures: b.value(0),
+						escaped: b.value(Cell::new(false)),
 					}
 				)
 			},
@@ -256,6 +280,7 @@ impl<'s> Context<'s> {
 						locals: b.unroot::<OptMember<ContextInternal>>(None),
 						sup_this: self.copy_sup_this(b),
 						n_captures: b.value(capture_count(&shape.captures)),
+						escaped: b.value(Cell::new(false)),
 					}
 				)
 			},
@@ -331,6 +356,7 @@ impl<'s> Context<'s> {
 						},
 						sup_this: self.copy_sup_this(b),
 						n_captures: b.value(capture_count(&shape.captures)),
+						escaped: b.value(Cell::new(false)),
 					}
 				)
 			},

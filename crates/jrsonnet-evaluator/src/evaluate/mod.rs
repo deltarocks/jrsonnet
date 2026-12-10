@@ -526,7 +526,7 @@ fn evaluate_index<'s>(
 		let key_val = evaluate(s, ctx, parts.expr(part.value))?;
 		indexable = match (&value, &key_val) {
 			(LocalVal::Obj(obj), LocalVal::Str(key)) => {
-				let key = key.clone().into_flat();
+				let key = key.lookup().unwrap_or_else(|| key.clone().into_flat());
 				match obj
 					.get(s, key.clone())
 					.with_description_src(loc, || format!("field <{key}> access"))?
@@ -639,7 +639,7 @@ fn index_str<'s>(str: &StrValue<'s>, n: f64) -> Result<LocalVal<'s>> {
 		reason = "n is checked positive, overflow will truncate as expected"
 	)]
 	let i = n as usize;
-	let flat = str.clone().into_flat();
+	let flat = str.cow_str();
 	#[allow(clippy::cast_possible_truncation, reason = "string is max 4g")]
 	if n >= 0.0
 		&& n <= f64::from(u32::MAX)
@@ -753,6 +753,9 @@ fn evaluate_static_obj_members<'s>(
 	ctx: Context<'s>,
 	members: Lir<'s, LObjStaticMembers>,
 ) -> LocalVal<'s> {
+	if members.bindings.is_empty() && members.asserts.is_none() {
+		return LocalVal::Obj(super_obj.unwrap_or_else(|| LocalObj::empty(s)));
+	}
 	let needs_unbound = members.this.is_some() || members.uses_super;
 
 	let mut bindings: Vec<MaybeUnbound<'s>> = Vec::with_capacity(members.bindings.len());
