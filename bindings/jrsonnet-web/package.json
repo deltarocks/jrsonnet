@@ -3,10 +3,10 @@
 	"license": "MIT",
 	"version": "0.5.0-pre99",
 	"scripts": {
-		"wasmbuild:normal": "deno run -A scripts/build.ts -p jrsonnet-web --skip-opt",
-		"wasmbuild:experimental": "deno task wasmbuild:normal --out lib-exp --features experimental",
-		"wasmbuild": "deno task wasmbuild:normal && deno task wasmbuild:experimental",
-		"prepack": "deno task wasmbuild && pnpm-prepare"
+		"wasmbuild:normal": "wasmbuild -p jrsonnet-web --skip-opt",
+		"wasmbuild:experimental": "wasmbuild -p jrsonnet-web --skip-opt --out lib-exp --features experimental",
+		"wasmbuild": "pnpm run wasmbuild:normal && pnpm run wasmbuild:experimental",
+		"prepack": "pnpm run wasmbuild && raphus"
 	},
 	"dependencies": {
 		"@std/assert": "jsr:^1.0.19"
@@ -25,8 +25,8 @@
 		"useTabs": true
 	},
 	"devDependencies": {
-		"@deno/wasmbuild": "jsr:^0.23.0",
-		"pnpm-prepare": "link:../../../../contrib/pnpm-prepare",
+		"@deltarocks/raphus": "^0.1.0",
+		"@dodoland/wasmbuild": "0.0.0",
 		"typescript": "^7.0.2"
 	},
 	"publishConfig": {

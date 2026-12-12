@@ -1,59 +1,73 @@
 use std::{
 	any::Any,
-	cell::RefCell,
 	fmt::{self, Debug},
-	mem::replace,
-	rc::Rc,
 };
 
-use jrsonnet_gcmodule::{Cc, Trace};
-use jrsonnet_interner::{IBytes, IStr};
-use jrsonnet_ir::TrivialVal;
+use jrsonnet_gc::{GcCellVec, GcSlice, IBytes, IStr, Leaf, Member, RootClone, Scope, Trace, scope};
 
-use super::{ArrValue, arridx};
+use super::{HeapArr, LocalArr, arridx};
 use crate::{
-	Context, Error, ObjValue, Result, Thunk, Val,
-	analyze::LExpr,
-	error::ErrorKind::InfiniteRecursionDetected,
+	Context, HeapContext, HeapObj, LocalObj, LocalObjBuilder, LocalVal, Result, Thunk,
+	analyze::TrivialVal,
+	error::{Error, ErrorBox, ErrorKind::InfiniteRecursionDetected},
 	evaluate::evaluate,
-	function::NativeFn,
-	typed::{IntoUntyped, Typed},
-	val::ThunkValue,
+	function::{CallLocation, HeapPreparedFuncVal, NativeFn, PreparedFuncVal},
+	lir::{ExprId, HeapLir, Lir, LirExt as _},
+	val::{HeapThunk, HeapVal, ThunkValue},
 };
 
-pub trait ArrayLike: Any + Trace + Debug {
+pub trait ArrayLike: Any + Debug {
 	fn len32(&self) -> u32;
 	fn is_empty(&self) -> bool {
 		self.len32() == 0
 	}
-	fn get32(&self, index: u32) -> Result<Option<Val>>;
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>>;
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>>;
+	fn get_lazy32<'s>(
+		&self,
+		this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>>;
 
-	fn is_cheap(&self) -> bool {
+	fn is_cheap(&self, _s: &Scope<'_>) -> bool {
 		false
 	}
 }
+
+jrsonnet_gc::gc_dyn!(dyn ArrayLike);
+
+impl dyn ArrayLike {
+	pub fn as_any(&self) -> &dyn Any {
+		self
+	}
+}
+
 trait ArrayCheap {
-	fn get32(&self, index: u32) -> Option<Val>;
+	fn get32<'s>(&self, index: u32) -> Option<LocalVal<'s>>;
 	fn len32(&self) -> u32;
 }
 impl<T> ArrayLike for T
 where
-	T: Any + Trace + Debug + ArrayCheap,
+	T: Any + Debug + ArrayCheap,
 {
 	fn len32(&self) -> u32 {
 		<T as ArrayCheap>::len32(self)
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
+	fn get32<'s>(&self, _s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
 		Ok(<T as ArrayCheap>::get32(self, index))
 	}
 
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		_s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
 		<T as ArrayCheap>::get32(self, index).map(Thunk::evaluated)
 	}
 
-	fn is_cheap(&self) -> bool {
+	fn is_cheap(&self, _s: &Scope<'_>) -> bool {
 		true
 	}
 }
@@ -62,14 +76,15 @@ impl ArrayCheap for () {
 	fn len32(&self) -> u32 {
 		0
 	}
-	fn get32(&self, _index: u32) -> Option<Val> {
+	fn get32<'s>(&self, _index: u32) -> Option<LocalVal<'s>> {
 		None
 	}
 }
 
 #[derive(Debug, Trace)]
+#[gc(rooted_names(HeapArr = LocalArr))]
 pub struct SliceArray {
-	pub(crate) inner: ArrValue,
+	pub(crate) inner: HeapArr,
 	pub(crate) from: u32,
 	pub(crate) to: u32,
 	pub(crate) step: u32,
@@ -85,16 +100,21 @@ impl ArrayLike for SliceArray {
 		(self.to - self.from).div_ceil(self.step)
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
-		self.inner.get32(self.map_idx(index))
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
+		self.inner.root(s).get32(s, self.map_idx(index))
 	}
 
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
-		self.inner.get_lazy32(self.map_idx(index))
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
+		self.inner.root(s).get_lazy32(s, self.map_idx(index))
 	}
 
-	fn is_cheap(&self) -> bool {
-		self.inner.is_cheap()
+	fn is_cheap(&self, s: &Scope<'_>) -> bool {
+		self.inner.0.get(s).is_cheap(s)
 	}
 }
 
@@ -102,131 +122,248 @@ impl ArrayCheap for IBytes {
 	fn len32(&self) -> u32 {
 		arridx(self.as_slice().len())
 	}
-	fn get32(&self, index: u32) -> Option<Val> {
+	fn get32<'s>(&self, index: u32) -> Option<LocalVal<'s>> {
 		self.as_slice()
 			.get(index as usize)
-			.map(|v| Val::Num((*v).into()))
+			.map(|v| LocalVal::Num((*v).into()))
 	}
 }
 
-impl ArrayCheap for Rc<Vec<TrivialVal>> {
-	fn get32(&self, index: u32) -> Option<Val> {
-		self.as_slice()
+impl ArrayCheap for HeapLir<[TrivialVal]> {
+	fn get32<'s>(&self, index: u32) -> Option<LocalVal<'s>> {
+		self.get()
+			.get()
 			.get(index as usize)
 			.map(|tv| tv.clone().into())
 	}
 
 	fn len32(&self) -> u32 {
-		arridx(self.as_slice().len())
+		arridx(self.get().len())
 	}
 }
 
-#[derive(Debug, Trace, Clone)]
-enum ArrayThunk {
-	Computed(Val),
-	Errored(Error),
+#[derive(Debug, Leaf)]
+pub struct CharArray(pub Vec<char>);
+impl ArrayCheap for CharArray {
+	fn get32<'s>(&self, index: u32) -> Option<LocalVal<'s>> {
+		self.0
+			.get(index as usize)
+			.map(|c| LocalVal::string(IStr::from(*c)))
+	}
+	fn len32(&self) -> u32 {
+		arridx(self.0.len())
+	}
+}
+
+#[derive(Debug, Trace)]
+#[gc(rooted_names(HeapVal = LocalVal))]
+pub struct EagerArray(pub GcSlice<HeapVal>);
+impl ArrayLike for EagerArray {
+	fn len32(&self) -> u32 {
+		arridx(self.0.len())
+	}
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
+		Ok(self.0.get(index as usize).map(|v| v.root(s)))
+	}
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
+		self.0
+			.get(index as usize)
+			.map(|v| Thunk::evaluated(v.root(s)))
+	}
+	fn is_cheap(&self, _s: &Scope<'_>) -> bool {
+		true
+	}
+}
+
+#[derive(Debug, Trace)]
+pub struct LazyArray(pub GcSlice<HeapThunk>);
+impl ArrayLike for LazyArray {
+	fn len32(&self) -> u32 {
+		arridx(self.0.len())
+	}
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
+		let Some(thunk) = self.0.get(index as usize) else {
+			return Ok(None);
+		};
+		thunk.read(s).finish(s).map(Some)
+	}
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
+		self.0.get(index as usize).map(|v| v.root(s))
+	}
+}
+
+impl Debug for HeapThunk {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Thunk")
+	}
+}
+impl Debug for HeapVal {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Val")
+	}
+}
+
+#[derive(Trace)]
+#[gc(drop = deferred, rooted_derive(Clone), rooted_names(HeapVal = LocalVal))]
+pub enum HeapArrayThunk {
+	Computed(HeapVal),
+	Errored(Member<ErrorBox>),
 	Waiting,
 	Pending,
 }
 
-#[derive(Debug, Trace, Clone)]
+impl Debug for HeapArrayThunk {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("ArrayThunk")
+	}
+}
+
+#[derive(Trace, Debug)]
+#[gc(drop = deferred, rooted_names(HeapArr = LocalArr))]
+struct ArrElemThunk {
+	arr: HeapArr,
+	index: u32,
+}
+impl ThunkValue for ArrElemThunk {
+	fn get<'s>(&self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		self.arr
+			.root(s)
+			.get32(s, self.index)
+			.transpose()
+			.expect("index checked")
+	}
+}
+
+fn cached_begin<'s>(
+	cached: &GcCellVec<HeapArrayThunk>,
+	s: &Scope<'s>,
+	index: u32,
+) -> Option<Result<Option<LocalVal<'s>>>> {
+	if index as usize >= cached.len() {
+		return Some(Ok(None));
+	}
+	match cached.get(index as usize, s).expect("index checked") {
+		ArrayThunk::Computed(c) => return Some(Ok(Some(c))),
+		ArrayThunk::Errored(e) => return Some(Err(e.0.clone())),
+		ArrayThunk::Pending => return Some(Err(InfiniteRecursionDetected.into())),
+		ArrayThunk::Waiting => {}
+	}
+	cached.set(index as usize, ArrayThunk::Pending);
+	None
+}
+
+fn cached_finish<'s>(
+	cached: &GcCellVec<HeapArrayThunk>,
+	s: &mut Scope<'s>,
+	index: u32,
+	reset_on_error: bool,
+	result: Result<LocalVal<'s>>,
+) -> Result<Option<LocalVal<'s>>> {
+	match &result {
+		Ok(v) => cached.set(index as usize, ArrayThunk::Computed(v.clone())),
+		Err(e) => cached.set(
+			index as usize,
+			if reset_on_error {
+				ArrayThunk::Waiting
+			} else {
+				ArrayThunk::Errored(s.alloc(ErrorBox(e.clone())))
+			},
+		),
+	}
+	result.map(Some)
+}
+
+fn cached_get_lazy<'s>(
+	cached: &GcCellVec<HeapArrayThunk>,
+	this: LocalArr<'s>,
+	s: &mut Scope<'s>,
+	index: u32,
+) -> Option<Thunk<'s>> {
+	if index as usize >= cached.len() {
+		return None;
+	}
+	match cached.get(index as usize, s).expect("index checked") {
+		ArrayThunk::Computed(c) => return Some(Thunk::evaluated(c)),
+		ArrayThunk::Errored(e) => return Some(Thunk::Err(e)),
+		ArrayThunk::Waiting | ArrayThunk::Pending => {}
+	}
+	Some(Thunk::lazy(s, ArrElemThunkRooted { arr: this, index }))
+}
+
+#[derive(Trace)]
+#[gc(drop = deferred)]
 pub struct ExprArray {
-	ctx: Context,
-	src: Rc<Vec<LExpr>>,
-	cached: Cc<RefCell<Vec<ArrayThunk>>>,
+	ctx: HeapContext,
+	src: HeapLir<[ExprId]>,
+	cached: GcCellVec<HeapArrayThunk>,
+}
+impl Debug for ExprArray {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("ExprArray")
+			.field("len", &self.src.get().len())
+			.finish_non_exhaustive()
+	}
 }
 impl ExprArray {
-	pub fn new(ctx: Context, src: Rc<Vec<LExpr>>) -> Self {
-		Self {
+	pub fn rooted<'s>(ctx: Context<'s>, src: Lir<'s, [ExprId]>) -> ExprArrayRooted<'s> {
+		ExprArrayRooted {
 			ctx,
-			cached: Cc::new(RefCell::new(vec![ArrayThunk::Waiting; src.len()])),
+			cached: vec![ArrayThunk::Waiting; src.len()],
 			src,
 		}
 	}
 }
 impl ArrayLike for ExprArray {
 	fn len32(&self) -> u32 {
-		arridx(self.cached.borrow().len())
+		arridx(self.cached.len())
 	}
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
-		if index >= self.len32() {
-			return Ok(None);
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
+		if let Some(done) = cached_begin(&self.cached, s, index) {
+			return done;
 		}
-		match &self.cached.borrow()[index as usize] {
-			ArrayThunk::Computed(c) => return Ok(Some(c.clone())),
-			ArrayThunk::Errored(e) => return Err(e.clone()),
-			ArrayThunk::Pending => return Err(InfiniteRecursionDetected.into()),
-			ArrayThunk::Waiting => {}
-		}
-
-		let ArrayThunk::Waiting = replace(
-			&mut self.cached.borrow_mut()[index as usize],
-			ArrayThunk::Pending,
-		) else {
-			unreachable!()
+		let ctx = self.ctx.root(s);
+		let src = self.src.root(s);
+		let result = {
+			scope!(let c, s, escapable);
+			let r = evaluate(c, ctx, src.expr(src[index as usize]));
+			c.escape::<Result<HeapVal, Error>>(r)
 		};
-
-		let result = evaluate(self.ctx.clone(), &self.src[index as usize]);
-		match result {
-			Ok(new_value) => {
-				self.cached.borrow_mut()[index as usize] = ArrayThunk::Computed(new_value.clone());
-				Ok(Some(new_value))
-			}
-			Err(e) => {
-				self.cached.borrow_mut()[index as usize] = ArrayThunk::Waiting;
-				Err(e)
-			}
-		}
+		cached_finish(&self.cached, s, index, true, result)
 	}
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
-		#[derive(Trace)]
-		struct ExprArrThunk {
-			expr: ExprArray,
-			index: u32,
-		}
-		impl ThunkValue for ExprArrThunk {
-			type Output = Val;
-
-			fn get(&self) -> Result<Self::Output> {
-				self.expr
-					.get32(self.index)
-					.transpose()
-					.expect("index checked")
-			}
-		}
-
-		if index >= self.len32() {
-			return None;
-		}
-		match &self.cached.borrow()[index as usize] {
-			ArrayThunk::Computed(c) => return Some(Thunk::evaluated(c.clone())),
-			ArrayThunk::Errored(e) => return Some(Thunk::errored(e.clone())),
-			ArrayThunk::Waiting | ArrayThunk::Pending => {}
-		}
-
-		Some(Thunk::new(ExprArrThunk {
-			expr: self.clone(),
-			index,
-		}))
-	}
-	fn is_cheap(&self) -> bool {
-		false
+	fn get_lazy32<'s>(
+		&self,
+		this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
+		cached_get_lazy(&self.cached, this, s, index)
 	}
 }
 
-#[derive(Trace, Debug)]
+#[derive(Debug, Trace)]
+#[gc(rooted_names(HeapArr = LocalArr))]
 pub struct ExtendedArray {
-	pub a: ArrValue,
-	pub b: ArrValue,
+	pub a: HeapArr,
+	pub b: HeapArr,
 	split: u32,
 	len: u32,
 }
 impl ExtendedArray {
-	pub fn new(a: ArrValue, b: ArrValue) -> Option<Self> {
+	pub fn rooted<'s>(a: LocalArr<'s>, b: LocalArr<'s>) -> Option<ExtendedArrayRooted<'s>> {
 		let a_len = a.len32();
 		let b_len = b.len32();
 		let len = a_len.checked_add(b_len)?;
-		Some(Self {
+		Some(ExtendedArrayRooted {
 			a,
 			b,
 			split: a_len,
@@ -272,18 +409,23 @@ where
 	}
 }
 impl ArrayLike for ExtendedArray {
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
 		if self.split > index {
-			self.a.get32(index)
+			self.a.root(s).get32(s, index)
 		} else {
-			self.b.get32(index - self.split)
+			self.b.root(s).get32(s, index - self.split)
 		}
 	}
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
 		if self.split > index {
-			self.a.get_lazy32(index)
+			self.a.root(s).get_lazy32(s, index)
 		} else {
-			self.b.get_lazy32(index - self.split)
+			self.b.root(s).get_lazy32(s, index - self.split)
 		}
 	}
 
@@ -291,39 +433,13 @@ impl ArrayLike for ExtendedArray {
 		self.len
 	}
 
-	fn is_cheap(&self) -> bool {
-		self.a.is_cheap() && self.b.is_cheap()
-	}
-}
-
-impl<T> ArrayLike for Vec<T>
-where
-	T: IntoUntyped + Trace + fmt::Debug,
-	for<'a> &'a T: IntoUntyped,
-{
-	fn len32(&self) -> u32 {
-		self.as_slice().len().try_into().unwrap_or(u32::MAX)
-	}
-
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
-		let Some(elem) = self.as_slice().get(index as usize) else {
-			return Ok(None);
-		};
-		IntoUntyped::into_untyped(elem).map(Some)
-	}
-
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
-		let elem = self.as_slice().get(index as usize)?;
-		Some(IntoUntyped::into_lazy_untyped(elem))
-	}
-
-	fn is_cheap(&self) -> bool {
-		!T::provides_lazy()
+	fn is_cheap(&self, s: &Scope<'_>) -> bool {
+		self.a.0.get(s).is_cheap(s) && self.b.0.get(s).is_cheap(s)
 	}
 }
 
 /// Inclusive range type
-#[derive(Debug, Trace, PartialEq, Eq)]
+#[derive(Debug, Leaf, PartialEq, Eq)]
 pub struct RangeArray {
 	start: i32,
 	end: i32,
@@ -353,8 +469,10 @@ impl RangeArray {
 	}
 }
 impl ArrayCheap for RangeArray {
-	fn get32(&self, index: u32) -> Option<Val> {
-		self.range().nth(index as usize).map(|i| Val::Num(i.into()))
+	fn get32<'s>(&self, index: u32) -> Option<LocalVal<'s>> {
+		self.range()
+			.nth(index as usize)
+			.map(|i| LocalVal::Num(i.into()))
 	}
 	fn len32(&self) -> u32 {
 		self.size()
@@ -362,226 +480,178 @@ impl ArrayCheap for RangeArray {
 }
 
 #[derive(Debug, Trace)]
-pub struct ReverseArray(pub ArrValue);
+#[gc(rooted_names(HeapArr = LocalArr))]
+pub struct ReverseArray(pub HeapArr, pub u32);
+impl ReverseArray {
+	pub fn rooted(inner: LocalArr<'_>) -> ReverseArrayRooted<'_> {
+		ReverseArrayRooted(inner, inner.len32())
+	}
+}
 impl ArrayLike for ReverseArray {
 	fn len32(&self) -> u32 {
-		self.0.len32()
+		self.1
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
-		self.0.get32(self.0.len32() - index - 1)
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
+		let inner = self.0.root(s);
+		inner.get32(s, inner.len32() - index - 1)
 	}
 
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
-		self.0.get_lazy32(self.0.len32() - index - 1)
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
+		let inner = self.0.root(s);
+		inner.get_lazy32(s, inner.len32() - index - 1)
 	}
 
-	fn is_cheap(&self) -> bool {
-		self.0.is_cheap()
+	fn is_cheap(&self, s: &Scope<'_>) -> bool {
+		self.0.0.get(s).is_cheap(s)
 	}
 }
 
-#[derive(Trace, Clone, Debug)]
-pub enum ArrayMapper {
-	Plain(NativeFn!((Val) -> Val)),
-	WithIndex(NativeFn!((u32, Val) -> Val)),
+#[derive(Trace, Debug)]
+#[gc(drop = deferred)]
+pub enum HeapArrayMapper {
+	Plain(HeapPreparedFuncVal),
+	WithIndex(HeapPreparedFuncVal),
 }
 
-#[derive(Trace, Debug, Clone)]
+impl Debug for HeapPreparedFuncVal {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("PreparedFuncVal")
+	}
+}
+
+#[derive(Trace, Debug)]
+#[gc(drop = deferred, rooted_names(HeapArr = LocalArr))]
 pub struct MappedArray {
-	inner: ArrValue,
-	cached: Cc<RefCell<Vec<ArrayThunk>>>,
-	mapper: ArrayMapper,
+	inner: HeapArr,
+	cached: GcCellVec<HeapArrayThunk>,
+	mapper: HeapArrayMapper,
 }
 impl MappedArray {
-	pub fn new(inner: ArrValue, mapper: ArrayMapper) -> Self {
+	pub fn rooted<'s>(inner: LocalArr<'s>, mapper: ArrayMapper<'s>) -> MappedArrayRooted<'s> {
 		let len = inner.len32();
-		Self {
+		MappedArrayRooted {
 			inner,
-			cached: Cc::new(RefCell::new(vec![ArrayThunk::Waiting; len as usize])),
+			cached: vec![ArrayThunk::Waiting; len as usize],
 			mapper,
 		}
 	}
-	fn evaluate(&self, index: u32, value: Val) -> Result<Val> {
-		match &self.mapper {
-			ArrayMapper::Plain(f) => f.call(value),
-			ArrayMapper::WithIndex(f) => f.call(index, value),
-		}
-	}
+}
+fn call_prepared<'s>(
+	f: &PreparedFuncVal<'s>,
+	s: &mut Scope<'s>,
+	args: &[Thunk<'s>],
+) -> Result<LocalVal<'s>> {
+	f.call(s, CallLocation::native(), args, &[])
 }
 impl ArrayLike for MappedArray {
 	fn len32(&self) -> u32 {
-		arridx(self.cached.borrow().len())
+		arridx(self.cached.len())
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
-		if index >= self.len32() {
-			return Ok(None);
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
+		if let Some(done) = cached_begin(&self.cached, s, index) {
+			return done;
 		}
-		match &self.cached.borrow()[index as usize] {
-			ArrayThunk::Computed(c) => return Ok(Some(c.clone())),
-			ArrayThunk::Errored(e) => return Err(e.clone()),
-			ArrayThunk::Pending => return Err(InfiniteRecursionDetected.into()),
-			ArrayThunk::Waiting => {}
-		}
-
-		let ArrayThunk::Waiting = replace(
-			&mut self.cached.borrow_mut()[index as usize],
-			ArrayThunk::Pending,
-		) else {
-			unreachable!()
+		let inner = self.inner.root(s);
+		let mapper = self.mapper.root(s);
+		let result = {
+			scope!(let c, s, escapable);
+			let r = inner.get32(c, index).and_then(|value| {
+				let value = value.expect("index checked");
+				match mapper {
+					ArrayMapper::Plain(f) => call_prepared(&f, c, &[Thunk::evaluated(value)]),
+					ArrayMapper::WithIndex(f) => call_prepared(
+						&f,
+						c,
+						&[
+							Thunk::evaluated(LocalVal::Num(index.into())),
+							Thunk::evaluated(value),
+						],
+					),
+				}
+			});
+			c.escape::<Result<HeapVal, Error>>(r)
 		};
-
-		let val = self
-			.inner
-			.get32(index)
-			.transpose()
-			.expect("index checked")
-			.and_then(|r| self.evaluate(index, r));
-
-		let new_value = match val {
-			Ok(v) => v,
-			Err(e) => {
-				self.cached.borrow_mut()[index as usize] = ArrayThunk::Errored(e.clone());
-				return Err(e);
-			}
-		};
-		self.cached.borrow_mut()[index as usize] = ArrayThunk::Computed(new_value.clone());
-		Ok(Some(new_value))
+		cached_finish(&self.cached, s, index, false, result)
 	}
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
-		#[derive(Trace)]
-		struct MappedArrayThunk {
-			arr: MappedArray,
-			index: u32,
-		}
-		impl ThunkValue for MappedArrayThunk {
-			type Output = Val;
-
-			fn get(&self) -> Result<Self::Output> {
-				self.arr
-					.get32(self.index)
-					.transpose()
-					.expect("index checked")
-			}
-		}
-
-		if index >= self.len32() {
-			return None;
-		}
-		match &self.cached.borrow()[index as usize] {
-			ArrayThunk::Computed(c) => return Some(Thunk::evaluated(c.clone())),
-			ArrayThunk::Errored(e) => return Some(Thunk::errored(e.clone())),
-			ArrayThunk::Waiting | ArrayThunk::Pending => {}
-		}
-
-		Some(Thunk::new(MappedArrayThunk {
-			arr: self.clone(),
-			index,
-		}))
+	fn get_lazy32<'s>(
+		&self,
+		this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
+		cached_get_lazy(&self.cached, this, s, index)
 	}
 }
-#[derive(Trace, Debug, Clone)]
+
+#[derive(Trace, Debug)]
+#[gc(drop = deferred)]
 pub struct MakeArray {
-	cached: Cc<RefCell<Vec<ArrayThunk>>>,
-	mapper: NativeFn!((u32,)->Val),
+	cached: GcCellVec<HeapArrayThunk>,
+	mapper: HeapPreparedFuncVal,
 }
 impl MakeArray {
-	pub fn new(len: u32, mapper: NativeFn!((u32)->Val)) -> Self {
-		Self {
-			cached: Cc::new(RefCell::new(vec![ArrayThunk::Waiting; len as usize])),
-			mapper,
+	pub fn rooted<'s>(len: u32, mapper: NativeFn!((u32,) -> LocalVal<'s>)) -> MakeArrayRooted<'s> {
+		MakeArrayRooted {
+			cached: vec![ArrayThunk::Waiting; len as usize],
+			mapper: mapper.prepared().clone(),
 		}
 	}
 }
 impl ArrayLike for MakeArray {
 	fn len32(&self) -> u32 {
-		arridx(self.cached.borrow().len())
+		arridx(self.cached.len())
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
-		if index >= self.len32() {
-			return Ok(None);
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
+		if let Some(done) = cached_begin(&self.cached, s, index) {
+			return done;
 		}
-		match &self.cached.borrow()[index as usize] {
-			ArrayThunk::Computed(c) => return Ok(Some(c.clone())),
-			ArrayThunk::Errored(e) => return Err(e.clone()),
-			ArrayThunk::Pending => return Err(InfiniteRecursionDetected.into()),
-			ArrayThunk::Waiting => {}
-		}
-
-		let ArrayThunk::Waiting = replace(
-			&mut self.cached.borrow_mut()[index as usize],
-			ArrayThunk::Pending,
-		) else {
-			unreachable!()
+		let mapper = self.mapper.root(s);
+		let result = {
+			scope!(let c, s, escapable);
+			let r = call_prepared(&mapper, c, &[Thunk::evaluated(LocalVal::Num(index.into()))]);
+			c.escape::<Result<HeapVal, Error>>(r)
 		};
-
-		let val = self.mapper.call(index);
-
-		let new_value = match val {
-			Ok(v) => v,
-			Err(e) => {
-				self.cached.borrow_mut()[index as usize] = ArrayThunk::Errored(e.clone());
-				return Err(e);
-			}
-		};
-		self.cached.borrow_mut()[index as usize] = ArrayThunk::Computed(new_value.clone());
-		Ok(Some(new_value))
+		cached_finish(&self.cached, s, index, false, result)
 	}
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
-		#[derive(Trace)]
-		struct MakeArrayThunk {
-			arr: MakeArray,
-			index: u32,
-		}
-		impl ThunkValue for MakeArrayThunk {
-			type Output = Val;
-
-			fn get(&self) -> Result<Self::Output> {
-				self.arr
-					.get32(self.index)
-					.transpose()
-					.expect("index checked")
-			}
-		}
-
-		if index >= self.len32() {
-			return None;
-		}
-		match &self.cached.borrow()[index as usize] {
-			ArrayThunk::Computed(c) => return Some(Thunk::evaluated(c.clone())),
-			ArrayThunk::Errored(e) => return Some(Thunk::errored(e.clone())),
-			ArrayThunk::Waiting | ArrayThunk::Pending => {}
-		}
-
-		Some(Thunk::new(MakeArrayThunk {
-			arr: self.clone(),
-			index,
-		}))
+	fn get_lazy32<'s>(
+		&self,
+		this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
+		cached_get_lazy(&self.cached, this, s, index)
 	}
 }
 
 #[derive(Trace, Debug)]
+#[gc(rooted_names(HeapArr = LocalArr))]
 pub struct RepeatedArray {
-	data: ArrValue,
+	data: HeapArr,
 	repeats: u32,
 	total_len: u32,
 }
 impl RepeatedArray {
-	pub fn new(data: ArrValue, repeats: u32) -> Option<Self> {
+	pub fn rooted(data: LocalArr<'_>, repeats: u32) -> Option<RepeatedArrayRooted<'_>> {
 		let total_len = data.len32().checked_mul(repeats)?;
-		Some(Self {
+		Some(RepeatedArrayRooted {
 			data,
 			repeats,
 			total_len,
 		})
 	}
 	fn map_idx(&self, index: u32) -> Option<u32> {
-		if index > self.total_len {
+		if index > self.total_len || self.repeats == 0 {
 			return None;
 		}
-		Some(index % self.data.len32())
+		Some(index % (self.total_len / self.repeats))
 	}
 }
 
@@ -590,32 +660,39 @@ impl ArrayLike for RepeatedArray {
 		self.total_len
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
 		let Some(idx) = self.map_idx(index) else {
 			return Ok(None);
 		};
-		self.data.get32(idx)
+		self.data.root(s).get32(s, idx)
 	}
 
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
 		let idx = self.map_idx(index)?;
-		self.data.get_lazy32(idx)
+		self.data.root(s).get_lazy32(s, idx)
 	}
 
-	fn is_cheap(&self) -> bool {
-		self.data.is_cheap()
+	fn is_cheap(&self, s: &Scope<'_>) -> bool {
+		self.data.0.get(s).is_cheap(s)
 	}
 }
 
 #[derive(Trace, Debug)]
+#[gc(drop = deferred, rooted_names(HeapObj = LocalObj))]
 pub struct PickObjectValues {
-	obj: ObjValue,
+	obj: HeapObj,
+	#[gc(leaf)]
 	keys: Vec<IStr>,
 }
 
 impl PickObjectValues {
-	pub fn new(obj: ObjValue, keys: Vec<IStr>) -> Self {
-		Self { obj, keys }
+	pub fn rooted(obj: LocalObj<'_>, keys: Vec<IStr>) -> PickObjectValuesRooted<'_> {
+		PickObjectValuesRooted { obj, keys }
 	}
 }
 
@@ -624,39 +701,52 @@ impl ArrayLike for PickObjectValues {
 		arridx(self.keys.len())
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
 		let Some(key) = self.keys.as_slice().get(index as usize) else {
 			return Ok(None);
 		};
-		Ok(Some(self.obj.get_or_bail(key.clone())?))
+		Ok(Some(self.obj.root(s).get_or_bail(s, key.clone())?))
 	}
 
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
 		let key = self.keys.as_slice().get(index as usize)?;
-		Some(self.obj.get_lazy_or_bail(key.clone()))
-	}
-
-	fn is_cheap(&self) -> bool {
-		false
+		Some(self.obj.root(s).get_lazy_or_bail(s, key.clone()))
 	}
 }
 
 #[derive(Trace, Debug)]
+#[gc(drop = deferred, rooted_names(HeapObj = LocalObj))]
 pub struct PickObjectKeyValues {
-	obj: ObjValue,
+	obj: HeapObj,
+	#[gc(leaf)]
 	keys: Vec<IStr>,
 }
 
 impl PickObjectKeyValues {
-	pub fn new(obj: ObjValue, keys: Vec<IStr>) -> Self {
-		Self { obj, keys }
+	pub fn rooted(obj: LocalObj<'_>, keys: Vec<IStr>) -> PickObjectKeyValuesRooted<'_> {
+		PickObjectKeyValuesRooted { obj, keys }
 	}
 }
 
-#[derive(Typed, IntoUntyped)]
-pub struct KeyValue {
-	key: IStr,
-	value: Thunk<Val>,
+mod names {
+	use crate::names;
+
+	names! {
+		key: "key",
+		value: "value",
+	}
+}
+
+fn key_value<'s>(s: &mut Scope<'s>, key: IStr, value: Thunk<'s>) -> LocalVal<'s> {
+	let mut out = LocalObjBuilder::with_capacity(2);
+	out.field(names::key()).value(LocalVal::string(key));
+	out.field(names::value()).thunk(value);
+	LocalVal::Obj(out.build(s))
 }
 
 impl ArrayLike for PickObjectKeyValues {
@@ -664,33 +754,35 @@ impl ArrayLike for PickObjectKeyValues {
 		arridx(self.keys.len())
 	}
 
-	fn get32(&self, index: u32) -> Result<Option<Val>> {
+	fn get32<'s>(&self, s: &mut Scope<'s>, index: u32) -> Result<Option<LocalVal<'s>>> {
 		let Some(key) = self.keys.as_slice().get(index as usize) else {
 			return Ok(None);
 		};
-		Ok(Some(
-			KeyValue::into_untyped(KeyValue {
-				key: key.clone(),
-				value: Thunk::evaluated(self.obj.get_or_bail(key.clone())?),
-			})
-			.expect("convertible"),
-		))
+		let value = self.obj.root(s).get_or_bail(s, key.clone())?;
+		Ok(Some(key_value(s, key.clone(), Thunk::evaluated(value))))
 	}
 
-	fn get_lazy32(&self, index: u32) -> Option<Thunk<Val>> {
+	fn get_lazy32<'s>(
+		&self,
+		_this: LocalArr<'s>,
+		s: &mut Scope<'s>,
+		index: u32,
+	) -> Option<Thunk<'s>> {
 		let key = self.keys.as_slice().get(index as usize)?;
 		// Nothing can fail in the key part, yet value is still
 		// lazy-evaluated
-		Some(Thunk::evaluated(
-			KeyValue::into_untyped(KeyValue {
-				key: key.clone(),
-				value: self.obj.get_lazy_or_bail(key.clone()),
-			})
-			.expect("convertible"),
-		))
+		let value = self.obj.root(s).get_lazy_or_bail(s, key.clone());
+		Some(Thunk::evaluated(key_value(s, key.clone(), value)))
 	}
+}
 
-	fn is_cheap(&self) -> bool {
-		false
+impl Debug for HeapContext {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Context")
 	}
+}
+
+#[allow(dead_code)]
+fn _member_is_thin(m: &Member<dyn ArrayLike>) -> usize {
+	size_of_val(m)
 }

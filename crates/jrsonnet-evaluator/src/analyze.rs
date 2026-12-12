@@ -14,16 +14,14 @@
 //! }
 //! ```
 
-use std::rc::Rc;
-
 use drop_bomb::DropBomb;
-use jrsonnet_gcmodule::Acyclic;
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::{IStr, Leaf};
 use jrsonnet_ir::{
 	ArgsDesc, AssertExpr, AssertStmt, BinaryOp, BinaryOpType, BindSpec, CompSpec, Destruct, Expr,
-	ExprParams, FieldName, ForSpecData, IdentityKind, IfElse, IfSpecData, ImportKind, ObjBody,
-	ObjComp, ObjMembers, Slice, SliceDesc, Span, Spanned, TrivialVal, UnaryOpType, Visibility,
-	function::FunctionSignature,
+	ExprParams, FieldName, ForSpecData, IdentityKind, IfElse, IfSpecData, ImportKind, NumValue,
+	ObjBody, ObjComp, ObjMembers, Slice, SliceDesc, Source, SourceSpan, Span, UnaryOpType,
+	Visibility,
+	function::{FunctionSignature, ParamDefault, ParamParse},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -32,6 +30,7 @@ use crate::{
 	arr::arridx,
 	error::{format_found, suggest_names},
 	gc::WithCapacityExt as _,
+	lir::{Code, CodeBuilder, ExprId, Spanned},
 	obj::{ObjFieldFlags, ObjShape, ShapeField, ordering::FieldIndex},
 };
 
@@ -81,7 +80,7 @@ impl AnalysisResult {
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Acyclic)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Leaf)]
 pub struct LocalId(pub u32);
 
 impl LocalId {
@@ -93,7 +92,7 @@ impl LocalId {
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Acyclic)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Leaf)]
 pub enum LSlot {
 	/// Enclosing frame locals (sibling letrec, params, etc.).
 	Local(LocalSlot),
@@ -101,7 +100,7 @@ pub enum LSlot {
 	Capture(CaptureSlot),
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct ClosureShape {
 	pub captures: Box<[LSlot]>,
 	pub n_locals: u16,
@@ -148,52 +147,70 @@ impl LocalDefinition {
 	}
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Clone, PartialEq, Eq, Leaf)]
+pub enum TrivialVal {
+	Null,
+	Bool(bool),
+	Num(NumValue),
+	Str(IStr),
+}
+
+impl From<jrsonnet_ir::TrivialVal<'_>> for TrivialVal {
+	fn from(value: jrsonnet_ir::TrivialVal<'_>) -> Self {
+		match value {
+			jrsonnet_ir::TrivialVal::Null => Self::Null,
+			jrsonnet_ir::TrivialVal::Bool(v) => Self::Bool(v),
+			jrsonnet_ir::TrivialVal::Num(v) => Self::Num(v),
+			jrsonnet_ir::TrivialVal::Str(v) => Self::Str(v.into()),
+		}
+	}
+}
+
+#[derive(Debug, Leaf)]
 pub enum LExpr {
 	Slot(LSlot),
 	Trivial(TrivialVal),
 	Arr {
 		shape: ClosureShape,
-		items: Rc<Vec<LExpr>>,
+		items: Box<[ExprId]>,
 	},
-	ArrConst(Rc<Vec<TrivialVal>>),
+	ArrConst(Vec<TrivialVal>),
 	ArrComp(Box<LArrComp>),
 	Obj(LObjBody),
-	ObjExtend(Box<LExpr>, LObjBody),
-	UnaryOp(UnaryOpType, Box<LExpr>),
+	ObjExtend(ExprId, LObjBody),
+	UnaryOp(UnaryOpType, ExprId),
 	BinaryOp {
-		lhs: Box<LExpr>,
+		lhs: ExprId,
 		op: BinaryOpType,
-		rhs: Box<LExpr>,
+		rhs: ExprId,
 	},
 	AssertExpr {
-		assert: Rc<LAssertStmt>,
-		rest: Box<LExpr>,
+		assert: LAssertStmt,
+		rest: ExprId,
 	},
-	Error(Span, Box<LExpr>),
+	Error(SourceSpan, ExprId),
 	LocalExpr(Box<LLocalExpr>),
 	Import {
 		kind: Spanned<ImportKind>,
-		kind_span: Span,
 		path: IStr,
 	},
 	Apply {
-		applicable: Box<LExpr>,
-		args: Spanned<LArgsDesc>,
+		applicable: ExprId,
+		args: Box<Spanned<LArgsDesc>>,
 		tailstrict: bool,
 	},
 	Index {
-		indexable: Box<LExpr>,
+		indexable: ExprId,
 		parts: Vec<LIndexPart>,
 	},
-	Function(Rc<LFunction>),
+	Function(Box<LFunction>),
 	IdentityFunction,
 	IfElse {
-		cond: Box<LExpr>,
-		cond_then: Box<LExpr>,
-		cond_else: Option<Box<LExpr>>,
+		cond: ExprId,
+		cond_then: ExprId,
+		cond_else: Option<ExprId>,
 	},
-	Slice(Box<LSliceExpr>),
+	Slice(LSliceExpr),
 	Super,
 
 	/// Allows partial evaluation of broken expression tree,
@@ -201,44 +218,44 @@ pub enum LExpr {
 	BadLocal(&'static str),
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LLocalExpr {
 	pub frame_shape: ClosureShape,
 	pub binds: Vec<LBind>,
-	pub body: LExpr,
+	pub body: ExprId,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LFunction {
 	pub name: Option<IStr>,
 	pub params: Vec<LParam>,
 	pub signature: FunctionSignature,
 
 	pub body_shape: ClosureShape,
-	pub body: Rc<LExpr>,
+	pub body: ExprId,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LParam {
 	pub name: Option<IStr>,
 	pub destruct: LDestruct,
 
-	pub default: Option<(ClosureShape, Rc<LExpr>)>,
+	pub default: Option<(ClosureShape, ExprId)>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LBind {
 	pub destruct: LDestruct,
 	pub value_shape: ClosureShape,
-	pub value: Rc<LExpr>,
+	pub value: ExprId,
 }
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Leaf)]
 pub struct CaptureSlot(pub(crate) u16);
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Leaf)]
 pub struct LocalSlot(pub(crate) u16);
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LDestruct {
 	Full(LocalSlot),
 	#[cfg(feature = "exp-destruct")]
@@ -256,17 +273,17 @@ pub enum LDestruct {
 	},
 }
 
-#[derive(Debug, Clone, Copy, Acyclic)]
+#[derive(Debug, Clone, Copy, Leaf)]
 pub enum LDestructRest {
 	Keep(LocalSlot),
 	Drop,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LDestructField {
 	pub name: IStr,
 	pub into: Option<LDestruct>,
-	pub default: Option<(ClosureShape, Rc<LExpr>)>,
+	pub default: Option<(ClosureShape, ExprId)>,
 }
 
 impl LDestruct {
@@ -310,43 +327,43 @@ impl LDestruct {
 	}
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LSliceExpr {
-	pub value: LExpr,
-	pub start: Option<LExpr>,
-	pub end: Option<LExpr>,
-	pub step: Option<LExpr>,
+	pub value: ExprId,
+	pub start: Option<ExprId>,
+	pub end: Option<ExprId>,
+	pub step: Option<ExprId>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LArgsDesc {
-	pub unnamed: Vec<Rc<LExpr>>,
+	pub unnamed: Vec<ExprId>,
 	pub names: Vec<IStr>,
-	pub values: Vec<Rc<LExpr>>,
+	pub values: Vec<ExprId>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LAssertStmt {
-	pub cond: Spanned<LExpr>,
-	pub message: Option<LExpr>,
+	pub cond: Spanned<ExprId>,
+	pub message: Option<ExprId>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LIndexPart {
-	pub span: Span,
-	pub value: LExpr,
+	pub span: SourceSpan,
+	pub value: ExprId,
 	#[cfg(feature = "exp-null-coaelse")]
 	pub null_coaelse: bool,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LObjBody {
-	MemberList(LObjMembers),
+	MemberList(Box<LObjMembers>),
 	StaticMembers(Box<LObjStaticMembers>),
 	ObjComp(Box<LObjComp>),
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjMembers {
 	pub frame_shape: ClosureShape,
 	/// If current object identity (`super`/`this`/`$`) is used, `this` should
@@ -357,61 +374,61 @@ pub struct LObjMembers {
 	/// True iff `super` is referenced by this object's members.
 	pub uses_super: bool,
 
-	pub locals: Rc<Vec<LBind>>,
-	pub asserts: Option<Rc<LObjAsserts>>,
+	pub locals: Vec<LBind>,
+	pub asserts: Option<Box<LObjAsserts>>,
 	pub fields: Vec<LFieldMember>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjStaticMembers {
 	pub frame_shape: ClosureShape,
 	pub this: Option<LocalSlot>,
 	pub set_dollar: bool,
 	pub uses_super: bool,
 
-	pub locals: Rc<Vec<LBind>>,
-	pub asserts: Option<Rc<LObjAsserts>>,
+	pub locals: Vec<LBind>,
+	pub asserts: Option<Box<LObjAsserts>>,
 
-	pub shape: Rc<ObjShape>,
-	pub bindings: Vec<Rc<(ClosureShape, LExpr)>>,
+	pub shape: ObjShape,
+	pub bindings: Vec<(ClosureShape, ExprId)>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjComp {
-	pub frame_shape: Rc<ClosureShape>,
+	pub frame_shape: ClosureShape,
 	pub this: Option<LocalSlot>,
 	pub set_dollar: bool,
 	pub uses_super: bool,
 
-	pub locals: Rc<Vec<LBind>>,
+	pub locals: Vec<LBind>,
 	pub field: LFieldMember,
 	pub compspecs: Vec<LCompSpec>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LFieldMember {
 	pub name: LFieldName,
 	pub plus: bool,
 	pub visibility: Visibility,
-	pub value: Rc<(ClosureShape, LExpr)>,
+	pub value: (ClosureShape, ExprId),
 }
 
-#[derive(Debug, Acyclic)]
-pub struct LClosure<T: Acyclic> {
+#[derive(Debug, Leaf)]
+pub struct LClosure<T> {
 	pub shape: ClosureShape,
 	pub value: T,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LObjAsserts {
 	pub shape: ClosureShape,
 	pub asserts: Vec<LAssertStmt>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LFieldName {
 	Fixed(IStr),
-	Dyn(LExpr),
+	Dyn(ExprId),
 }
 impl LFieldName {
 	fn function_name(&self) -> Option<IStr> {
@@ -422,20 +439,20 @@ impl LFieldName {
 	}
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub struct LArrComp {
 	pub value_shape: ClosureShape,
-	pub value: Rc<LExpr>,
+	pub value: ExprId,
 	pub compspecs: Vec<LCompSpec>,
 }
 
-#[derive(Debug, Acyclic)]
+#[derive(Debug, Leaf)]
 pub enum LCompSpec {
-	If(LExpr),
+	If(ExprId),
 	For {
 		frame_shape: ClosureShape,
 		destruct: LDestruct,
-		over: LExpr,
+		over: ExprId,
 		/// Is `over` does not depend on any variable introduced by an earlier for-spec in this comprehension chain
 		/// Note: If true, then the `over` expression should be evaluated OUTSIDE of the compspec closure, using the
 		/// outer arraycomp/objcomp context.
@@ -447,7 +464,7 @@ pub enum LCompSpec {
 		key: LocalSlot,
 		visibility: jrsonnet_ir::Visibility,
 		value: LDestruct,
-		over: LExpr,
+		over: ExprId,
 		/// Note: If true, then the `over` expression should be evaluated OUTSIDE of the compspec closure, using the
 		/// outer arraycomp/objcomp context.
 		loop_invariant: bool,
@@ -502,7 +519,7 @@ impl<'s> FrameAlloc<'s> {
 		match bind {
 			BindSpec::Field { into, .. } => self.alloc_destruct(into),
 			BindSpec::Function { name, .. } => {
-				let (_, id) = self.define_local(name.value.clone(), Some(name.span.clone()))?;
+				let (_, id) = self.define_local(name.value.into(), Some(name.span))?;
 				Some(LDestruct::Full(id))
 			}
 		}
@@ -510,7 +527,7 @@ impl<'s> FrameAlloc<'s> {
 	fn alloc_destruct(&mut self, destruct: &Destruct) -> Option<LDestruct> {
 		Some(match destruct {
 			Destruct::Full(name) => {
-				let (_, id) = self.define_local(name.value.clone(), Some(name.span.clone()))?;
+				let (_, id) = self.define_local(name.value.into(), Some(name.span))?;
 				LDestruct::Full(id)
 			}
 			#[cfg(feature = "exp-destruct")]
@@ -523,7 +540,7 @@ impl<'s> FrameAlloc<'s> {
 					.collect::<Option<Vec<_>>>()?;
 				let rest = match rest {
 					Some(jrsonnet_ir::DestructRest::Keep(name)) => {
-						let (_, id) = self.define_local(name.clone(), None)?;
+						let (_, id) = self.define_local((*name).into(), None)?;
 						Some(LDestructRest::Keep(id))
 					}
 					Some(jrsonnet_ir::DestructRest::Drop) => Some(LDestructRest::Drop),
@@ -539,14 +556,14 @@ impl<'s> FrameAlloc<'s> {
 			Destruct::Object { fields, rest } => {
 				let mut l_fields: Vec<(IStr, LDestruct)> = Vec::with_capacity(fields.len());
 				// Allocate destruct LocalIds, then analyse defaults
-				for (name, into, _default) in fields {
+				for (name, into, _default) in *fields {
 					let into = if let Some(inner) = into {
 						self.alloc_destruct(inner)?
 					} else {
-						let (_, id) = self.define_local(name.clone(), None)?;
+						let (_, id) = self.define_local((*name).into(), None)?;
 						LDestruct::Full(id)
 					};
-					l_fields.push((name.clone(), into));
+					l_fields.push((IStr::from(*name), into));
 				}
 				// All locals exist, so defaults can reference any sibling.
 				let l_fields: Vec<LDestructField> = l_fields
@@ -557,7 +574,7 @@ impl<'s> FrameAlloc<'s> {
 							Some(e) => {
 								let mut default_taint = AnalysisResult::default();
 								Some(self.stack.in_using_closure(|stack| {
-									Rc::new(analyze(&e.value, stack, &mut default_taint))
+									analyze(&e.value, stack, &mut default_taint)
 								}))
 							}
 							None => None,
@@ -571,7 +588,7 @@ impl<'s> FrameAlloc<'s> {
 					.collect();
 				let rest = match rest {
 					Some(jrsonnet_ir::DestructRest::Keep(name)) => {
-						let (_, id) = self.define_local(name.clone(), None)?;
+						let (_, id) = self.define_local((*name).into(), None)?;
 						Some(LDestructRest::Keep(id))
 					}
 					Some(jrsonnet_ir::DestructRest::Drop) => Some(LDestructRest::Drop),
@@ -752,10 +769,10 @@ impl PendingBody<'_> {
 				if def.used_by_sibling {
 					stack.report_warning(
 						format!("local is only referenced by unused siblings: {}", def.name),
-						def.span.clone(),
+						def.span,
 					);
 				} else {
-					stack.report_warning(format!("unused local: {}", def.name), def.span.clone());
+					stack.report_warning(format!("unused local: {}", def.name), def.span);
 				}
 			} else if def.analysis.local_dependent_depth > def.defined_at_depth
 				&& def.analysis.object_dependent_depth > def.defined_at_depth
@@ -765,7 +782,7 @@ impl PendingBody<'_> {
 				// this local's scope - can be hoisted, unfortunately not automatically.
 				stack.report_warning(
 					format!("local could be hoisted to an outer scope: {}", def.name),
-					def.span.clone(),
+					def.span,
 				);
 			}
 		}
@@ -861,17 +878,17 @@ impl Closures {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum DiagLevel {
 	Error,
 	Warning,
 }
 
-#[derive(Debug, Clone, Acyclic)]
+#[derive(Debug, Clone, Leaf)]
 pub struct Diagnostic {
 	pub level: DiagLevel,
 	pub message: String,
-	pub span: Option<Span>,
+	pub span: Option<SourceSpan>,
 }
 
 struct DefiningClosure {
@@ -941,6 +958,9 @@ pub struct AnalysisStack {
 	diagnostics: Vec<Diagnostic>,
 	/// Whenever analysis would be broken due to static analysis error.
 	errored: bool,
+
+	code: CodeBuilder,
+	source: Source,
 }
 
 #[must_use]
@@ -949,7 +969,7 @@ struct ClosureOnStack {
 }
 
 impl AnalysisStack {
-	pub fn new() -> Self {
+	pub fn new(source: Source) -> Self {
 		Self {
 			local_defs: Vec::new(),
 			local_by_name: FxHashMap::default(),
@@ -964,7 +984,17 @@ impl AnalysisStack {
 			closure_stack: Vec::new(),
 			diagnostics: Vec::new(),
 			errored: false,
+			code: CodeBuilder::default(),
+			source,
 		}
+	}
+
+	fn source_span(&self, span: Span) -> SourceSpan {
+		SourceSpan(self.source.clone(), span.0, span.1)
+	}
+
+	fn push(&mut self, expr: LExpr) -> ExprId {
+		self.code.push(expr)
 	}
 
 	fn push_root_closure(&mut self, externals: u16) -> ClosureOnStack {
@@ -1098,6 +1128,7 @@ impl AnalysisStack {
 
 	fn report_error(&mut self, msg: impl Into<String>, span: Option<Span>) {
 		self.errored = true;
+		let span = span.map(|span| self.source_span(span));
 		self.diagnostics.push(Diagnostic {
 			level: DiagLevel::Error,
 			message: msg.into(),
@@ -1105,6 +1136,7 @@ impl AnalysisStack {
 		});
 	}
 	fn report_warning(&mut self, msg: impl Into<String>, span: Option<Span>) {
+		let span = span.map(|span| self.source_span(span));
 		self.diagnostics.push(Diagnostic {
 			level: DiagLevel::Warning,
 			message: msg.into(),
@@ -1171,12 +1203,6 @@ impl AnalysisStack {
 			.rev()
 			.find_map(|c| c.defining.as_ref())
 			.expect("no enclosing defining closure frame")
-	}
-}
-
-impl Default for AnalysisStack {
-	fn default() -> Self {
-		Self::new()
 	}
 }
 
@@ -1374,7 +1400,7 @@ fn analyze_assert(
 	let cond = analyze(&stmt.assertion.value, stack, taint);
 	let message = stmt.message.as_ref().map(|m| analyze(m, stack, taint));
 	LAssertStmt {
-		cond: Spanned::new(cond, stmt.assertion.span.clone()),
+		cond: Spanned::new(cond, stack.source_span(stmt.assertion.span)),
 		message,
 	}
 }
@@ -1385,19 +1411,19 @@ pub fn analyze_named(
 	expr: &Expr,
 	stack: &mut AnalysisStack,
 	taint: &mut AnalysisResult,
-) -> LExpr {
+) -> ExprId {
 	if let Expr::Function(span, params, body) = expr {
-		return analyze_function(Some(name), span, params, body, stack, taint);
+		return analyze_function(Some(name), *span, params, body, stack, taint);
 	}
 	analyze(expr, stack, taint)
 }
 #[allow(clippy::too_many_lines)]
-pub fn analyze(expr: &Expr, stack: &mut AnalysisStack, taint: &mut AnalysisResult) -> LExpr {
-	match expr {
+pub fn analyze(expr: &Expr, stack: &mut AnalysisStack, taint: &mut AnalysisResult) -> ExprId {
+	let lowered = match expr {
 		Expr::Identity(span, l) => match l {
 			IdentityKind::This => stack.use_this(taint).map_or_else(
 				|| {
-					stack.report_error("`self` used outside of object", Some(span.clone()));
+					stack.report_error("`self` used outside of object", Some(*span));
 					LExpr::BadLocal("self")
 				},
 				LExpr::Slot,
@@ -1406,135 +1432,123 @@ pub fn analyze(expr: &Expr, stack: &mut AnalysisStack, taint: &mut AnalysisResul
 				if stack.use_super(taint).is_some() {
 					LExpr::Super
 				} else {
-					stack.report_error("`super` used outside of object", Some(span.clone()));
+					stack.report_error("`super` used outside of object", Some(*span));
 					LExpr::BadLocal("super")
 				}
 			}
 			IdentityKind::Dollar => stack.use_dollar(taint).map_or_else(
 				|| {
-					stack.report_error("`$` used outside of object", Some(span.clone()));
+					stack.report_error("`$` used outside of object", Some(*span));
 					LExpr::BadLocal("$")
 				},
 				LExpr::Slot,
 			),
 		},
-		Expr::Trivial(tv) => LExpr::Trivial(tv.clone()),
+		Expr::Trivial(tv) => LExpr::Trivial((*tv).into()),
 		Expr::Var(v) => stack
-			.use_local(&v.value, v.span.clone(), taint)
+			.use_local(&IStr::from(v.value), v.span, taint)
 			.map_or_else(|| LExpr::BadLocal("ref"), LExpr::Slot),
 		Expr::Arr(a) => {
 			if a.iter().all(|i| matches!(i, Expr::Trivial(_))) {
 				let trivials: Vec<_> = a
 					.iter()
 					.map(|i| match i {
-						Expr::Trivial(tv) => tv.clone(),
+						Expr::Trivial(tv) => (*tv).into(),
 						_ => unreachable!("checked above"),
 					})
 					.collect();
-				return LExpr::ArrConst(Rc::new(trivials));
-			}
-			let (shape, items) = stack.in_using_closure(|stack| {
-				a.iter()
-					.map(|v| analyze(v, stack, taint))
-					.collect::<Vec<_>>()
-			});
-			LExpr::Arr {
-				shape,
-				items: Rc::new(items),
+				LExpr::ArrConst(trivials)
+			} else {
+				let (shape, items) = stack.in_using_closure(|stack| {
+					a.iter()
+						.map(|v| analyze(v, stack, taint))
+						.collect::<Box<[_]>>()
+				});
+				LExpr::Arr { shape, items }
 			}
 		}
 		Expr::ArrComp(inner, comp) => analyze_arr_comp(inner, comp, stack, taint),
 		Expr::Obj(obj) => LExpr::Obj(analyze_obj_body(obj, stack, taint)),
-		Expr::ObjExtend(base, obj) => LExpr::ObjExtend(
-			Box::new(analyze(base, stack, taint)),
-			analyze_obj_body(obj, stack, taint),
-		),
-		Expr::UnaryOp(op, value) => LExpr::UnaryOp(*op, Box::new(analyze(value, stack, taint))),
+		Expr::ObjExtend(base, obj) => {
+			let base = analyze(base, stack, taint);
+			LExpr::ObjExtend(base, analyze_obj_body(obj, stack, taint))
+		}
+		Expr::UnaryOp(op, value) => LExpr::UnaryOp(*op, analyze(value, stack, taint)),
 		Expr::BinaryOp(op) => {
 			let BinaryOp {
 				lhs,
 				op: optype,
 				rhs,
 			} = &**op;
+			let lhs = analyze(lhs, stack, taint);
+			let rhs = analyze(rhs, stack, taint);
 			LExpr::BinaryOp {
-				lhs: Box::new(analyze(lhs, stack, taint)),
+				lhs,
 				op: *optype,
-				rhs: Box::new(analyze(rhs, stack, taint)),
+				rhs,
 			}
 		}
 		Expr::AssertExpr(assert) => {
 			let AssertExpr { assert, rest } = &**assert;
-			let assert = Rc::new(analyze_assert(assert, stack, taint));
-			let rest = Box::new(analyze(rest, stack, taint));
+			let assert = analyze_assert(assert, stack, taint);
+			let rest = analyze(rest, stack, taint);
 			LExpr::AssertExpr { assert, rest }
 		}
-		Expr::LocalExpr(binds, body) => analyze_local_expr(binds, body, stack, taint),
+		Expr::LocalExpr(binds, body) => return analyze_local_expr(binds, body, stack, taint),
 		Expr::Import(kind, path_expr) => {
-			let Expr::Trivial(TrivialVal::Str(path)) = &**path_expr else {
-				stack.report_error(
-					"import path must be a string literal",
-					Some(kind.span.clone()),
-				);
-				return LExpr::BadLocal("bad import");
-			};
-			LExpr::Import {
-				kind: kind.clone(),
-				kind_span: kind.span.clone(),
-				path: path.clone(),
+			if let Expr::Trivial(jrsonnet_ir::TrivialVal::Str(path)) = &**path_expr {
+				LExpr::Import {
+					kind: Spanned::new(kind.value, stack.source_span(kind.span)),
+					path: IStr::from(*path),
+				}
+			} else {
+				stack.report_error("import path must be a string literal", Some(kind.span));
+				LExpr::BadLocal("bad import")
 			}
 		}
 		Expr::ErrorStmt(span, inner) => {
-			LExpr::Error(span.clone(), Box::new(analyze(inner, stack, taint)))
+			LExpr::Error(stack.source_span(*span), analyze(inner, stack, taint))
 		}
 		Expr::Apply(applicable, args, tailstrict) => {
-			let app = analyze(applicable, stack, taint);
+			let applicable = analyze(applicable, stack, taint);
 			let ArgsDesc {
 				unnamed,
 				names,
 				values,
 			} = &args.value;
-			let unnamed_l = unnamed
-				.iter()
-				.map(|a| Rc::new(analyze(a, stack, taint)))
-				.collect();
-			let values_l = values
-				.iter()
-				.map(|a| Rc::new(analyze(a, stack, taint)))
-				.collect();
+			let unnamed = unnamed.iter().map(|a| analyze(a, stack, taint)).collect();
+			let values = values.iter().map(|a| analyze(a, stack, taint)).collect();
 			LExpr::Apply {
-				applicable: Box::new(app),
-				args: Spanned::new(
+				applicable,
+				args: Box::new(Spanned::new(
 					LArgsDesc {
-						unnamed: unnamed_l,
-						names: names.clone(),
-						values: values_l,
+						unnamed,
+						names: names.iter().map(|name| IStr::from(*name)).collect(),
+						values,
 					},
-					args.span.clone(),
-				),
+					stack.source_span(args.span),
+				)),
 				tailstrict: *tailstrict,
 			}
 		}
 		Expr::Index { indexable, parts } => {
-			let idx = analyze(indexable, stack, taint);
-			let parts_l = parts
+			let indexable = analyze(indexable, stack, taint);
+			let parts = parts
 				.iter()
 				.map(|p| {
 					let value = analyze(&p.value, stack, taint);
 					LIndexPart {
-						span: p.span.clone(),
+						span: stack.source_span(p.span),
 						value,
 						#[cfg(feature = "exp-null-coaelse")]
 						null_coaelse: p.null_coaelse,
 					}
 				})
 				.collect();
-			LExpr::Index {
-				indexable: Box::new(idx),
-				parts: parts_l,
-			}
+			LExpr::Index { indexable, parts }
 		}
 		Expr::Function(span, params, body) => {
-			analyze_function(None, span, params, body, stack, taint)
+			return analyze_function(None, *span, params, body, stack, taint);
 		}
 		Expr::IfElse(ifelse) => {
 			let IfElse {
@@ -1542,15 +1556,13 @@ pub fn analyze(expr: &Expr, stack: &mut AnalysisStack, taint: &mut AnalysisResul
 				cond_then,
 				cond_else,
 			} = &**ifelse;
-			let cond_l = analyze(&cond.cond, stack, taint);
-			let then_l = analyze(cond_then, stack, taint);
-			let else_l = cond_else
-				.as_ref()
-				.map(|e| Box::new(analyze(e, stack, taint)));
+			let cond = analyze(&cond.cond, stack, taint);
+			let cond_then = analyze(cond_then, stack, taint);
+			let cond_else = cond_else.as_ref().map(|e| analyze(e, stack, taint));
 			LExpr::IfElse {
-				cond: Box::new(cond_l),
-				cond_then: Box::new(then_l),
-				cond_else: else_l,
+				cond,
+				cond_then,
+				cond_else,
 			}
 		}
 		Expr::Slice(slice) => {
@@ -1558,18 +1570,19 @@ pub fn analyze(expr: &Expr, stack: &mut AnalysisStack, taint: &mut AnalysisResul
 				value,
 				slice: SliceDesc { start, end, step },
 			} = &**slice;
-			let value_l = analyze(value, stack, taint);
-			let start_l = start.as_ref().map(|e| analyze(&e.value, stack, taint));
-			let end_l = end.as_ref().map(|e| analyze(&e.value, stack, taint));
-			let step_l = step.as_ref().map(|e| analyze(&e.value, stack, taint));
-			LExpr::Slice(Box::new(LSliceExpr {
-				value: value_l,
-				start: start_l,
-				end: end_l,
-				step: step_l,
-			}))
+			let value = analyze(value, stack, taint);
+			let start = start.as_ref().map(|e| analyze(&e.value, stack, taint));
+			let end = end.as_ref().map(|e| analyze(&e.value, stack, taint));
+			let step = step.as_ref().map(|e| analyze(&e.value, stack, taint));
+			LExpr::Slice(LSliceExpr {
+				value,
+				start,
+				end,
+				step,
+			})
 		}
-	}
+	};
+	stack.push(lowered)
 }
 
 fn analyze_local_expr(
@@ -1577,7 +1590,7 @@ fn analyze_local_expr(
 	body: &Expr,
 	stack: &mut AnalysisStack,
 	taint: &mut AnalysisResult,
-) -> LExpr {
+) -> ExprId {
 	if binds.is_empty() {
 		return analyze(body, stack, taint);
 	}
@@ -1587,31 +1600,31 @@ fn analyze_local_expr(
 		analyze(body, stack, taint)
 	});
 	let frame_shape = stack.pop_closure(closure);
-	LExpr::LocalExpr(Box::new(LLocalExpr {
+	stack.push(LExpr::LocalExpr(Box::new(LLocalExpr {
 		frame_shape,
 		binds: l_binds,
 		body: body_expr,
-	}))
+	})))
 }
 
 fn analyze_bind_value(
 	bind: &BindSpec,
 	stack: &mut AnalysisStack,
 	taint: &mut AnalysisResult,
-) -> LExpr {
+) -> ExprId {
 	match bind {
 		BindSpec::Field {
 			value: Expr::Function(span, params, value),
 			into: Destruct::Full(name),
-		} => analyze_function(Some(name.value.clone()), span, params, value, stack, taint),
+		} => analyze_function(Some(name.value.into()), *span, params, value, stack, taint),
 		BindSpec::Field { value, .. } => analyze(value, stack, taint),
 		BindSpec::Function {
 			params,
 			value,
 			name,
 		} => analyze_function(
-			Some(name.value.clone()),
-			&name.span,
+			Some(name.value.into()),
+			name.span,
 			params,
 			value,
 			stack,
@@ -1646,7 +1659,7 @@ fn process_local_frame<R>(
 			l_binds.push(LBind {
 				destruct,
 				value_shape,
-				value: Rc::new(value),
+				value,
 			});
 		} else {
 			pending.closures.push_spec(0, &[]);
@@ -1662,17 +1675,17 @@ fn process_local_frame<R>(
 
 fn analyze_function(
 	name: Option<IStr>,
-	span: &Span,
+	span: Span,
 	params: &ExprParams,
 	body: &Expr,
 	stack: &mut AnalysisStack,
 	taint: &mut AnalysisResult,
-) -> LExpr {
+) -> ExprId {
 	let mut alloc = FrameAlloc::new(stack);
 	let closure = alloc.push_locals_closure();
 
 	let mut param_destructs: Vec<Option<LDestruct>> = Vec::with_capacity(params.exprs.len());
-	for p in &params.exprs {
+	for p in params.exprs {
 		param_destructs.push(alloc.alloc_destruct(&p.destruct));
 	}
 
@@ -1687,14 +1700,14 @@ fn analyze_function(
 				Some(
 					pending
 						.stack
-						.in_using_closure(|stack| Rc::new(analyze(d, stack, &mut value_taint))),
+						.in_using_closure(|stack| analyze(d, stack, &mut value_taint)),
 				)
 			},
 		);
 		taint.taint_by(value_taint);
 		if let Some(destruct) = destruct {
 			let name = match &p.destruct {
-				Destruct::Full(n) => Some(n.value.clone()),
+				Destruct::Full(n) => Some(IStr::from(n.value)),
 				#[cfg(feature = "exp-destruct")]
 				_ => None,
 			};
@@ -1718,24 +1731,32 @@ fn analyze_function(
 	if l_params.len() == 1 && l_params[0].default.is_none() {
 		#[allow(irrefutable_let_patterns, reason = "refutable with exp-destruct")]
 		if let LDestruct::Full(param_slot) = &l_params[0].destruct
-			&& let LExpr::Slot(LSlot::Local(s)) = &body_expr
+			&& let LExpr::Slot(LSlot::Local(s)) = stack.code.get(body_expr)
 			&& s == param_slot
 		{
 			stack.report_warning(
 				"do not define identity functions manually, use std.id instead",
-				Some(span.clone()),
+				Some(span),
 			);
-			return LExpr::IdentityFunction {};
+			return stack.push(LExpr::IdentityFunction {});
 		}
 	}
 
-	LExpr::Function(Rc::new(LFunction {
+	stack.push(LExpr::Function(Box::new(LFunction {
 		name,
 		params: l_params,
-		signature: params.signature.clone(),
+		signature: FunctionSignature::new(
+			params
+				.exprs
+				.iter()
+				.map(|p| {
+					ParamParse::new(p.destruct.name(), ParamDefault::exists(p.default.is_some()))
+				})
+				.collect(),
+		),
 		body_shape,
-		body: Rc::new(body_expr),
-	}))
+		body: body_expr,
+	})))
 }
 
 fn analyze_obj_body(
@@ -1748,7 +1769,7 @@ fn analyze_obj_body(
 			let lowered = analyze_obj_members(members, stack, taint);
 			match try_lower_static(lowered) {
 				Ok(static_members) => LObjBody::StaticMembers(Box::new(static_members)),
-				Err(member_list) => LObjBody::MemberList(member_list),
+				Err(member_list) => LObjBody::MemberList(Box::new(member_list)),
 			}
 		}
 		ObjBody::ObjComp(comp) => LObjBody::ObjComp(Box::new(analyze_obj_comp(comp, stack, taint))),
@@ -1756,16 +1777,24 @@ fn analyze_obj_body(
 }
 
 fn try_lower_static(members: LObjMembers) -> Result<LObjStaticMembers, LObjMembers> {
-	let mut seen: FxHashSet<IStr> = FxHashSet::with_capacity(members.fields.len());
+	let mut names = Vec::with_capacity(members.fields.len());
 	for f in &members.fields {
 		match &f.name {
-			LFieldName::Fixed(name) => {
-				if !seen.insert(name.clone()) {
-					return Err(members);
-				}
-			}
+			LFieldName::Fixed(name) => names.push(name),
 			LFieldName::Dyn(_) => return Err(members),
 		}
+	}
+	let unique = if names.len() <= 16 {
+		names
+			.iter()
+			.enumerate()
+			.all(|(i, name)| !names[..i].contains(name))
+	} else {
+		let mut seen: FxHashSet<&IStr> = FxHashSet::with_capacity(names.len());
+		names.iter().all(|name| seen.insert(*name))
+	};
+	if !unique {
+		return Err(members);
 	}
 
 	let LObjMembers {
@@ -1803,7 +1832,7 @@ fn try_lower_static(members: LObjMembers) -> Result<LObjStaticMembers, LObjMembe
 		uses_super,
 		locals,
 		asserts,
-		shape: Rc::new(ObjShape::new(shape_fields)),
+		shape: ObjShape::new(shape_fields),
 		bindings,
 	})
 }
@@ -1823,7 +1852,7 @@ fn analyze_obj_members(
 	let field_names: Vec<LFieldName> = fields
 		.iter()
 		.map(|f| match &f.name.value {
-			FieldName::Fixed(s) => LFieldName::Fixed(s.clone()),
+			FieldName::Fixed(s) => LFieldName::Fixed(IStr::from(*s)),
 			FieldName::Dyn(e) => LFieldName::Dyn(analyze(e, stack, taint)),
 		})
 		.collect();
@@ -1836,14 +1865,14 @@ fn analyze_obj_members(
 				} else {
 					let (shape, l_asserts) = stack.in_using_closure(|stack| {
 						let mut l_asserts = Vec::with_capacity(asserts.len());
-						for a in asserts {
+						for a in *asserts {
 							let mut assert_taint = AnalysisResult::default();
 							l_asserts.push(analyze_assert(a, stack, &mut assert_taint));
 							taint.taint_by(assert_taint);
 						}
 						l_asserts
 					});
-					Some(Rc::new(LObjAsserts {
+					Some(Box::new(LObjAsserts {
 						shape,
 						asserts: l_asserts,
 					}))
@@ -1854,7 +1883,7 @@ fn analyze_obj_members(
 						if let Some(params) = &f.params {
 							analyze_function(
 								name.function_name(),
-								&f.name.span,
+								f.name.span,
 								params,
 								&f.value,
 								stack,
@@ -1868,7 +1897,7 @@ fn analyze_obj_members(
 						name,
 						plus: f.plus,
 						visibility: f.visibility,
-						value: Rc::new(value),
+						value,
 					});
 				}
 				(l_asserts_opt, l_fields)
@@ -1882,7 +1911,7 @@ fn analyze_obj_members(
 		this: this_slot,
 		set_dollar: usage.set_dollar,
 		uses_super: usage.uses_super,
-		locals: Rc::new(l_binds),
+		locals: l_binds,
 		asserts: l_asserts_opt,
 		fields: l_fields,
 	}
@@ -1893,19 +1922,19 @@ fn analyze_obj_comp(
 	stack: &mut AnalysisStack,
 	taint: &mut AnalysisResult,
 ) -> LObjComp {
-	let res = analyze_comp_specs(&comp.compspecs, stack, taint, |stack, taint| {
+	let res = analyze_comp_specs(comp.compspecs, stack, taint, |stack, taint| {
 		let field_name = match &comp.field.name.value {
-			FieldName::Fixed(s) => LFieldName::Fixed(s.clone()),
+			FieldName::Fixed(s) => LFieldName::Fixed(IStr::from(*s)),
 			FieldName::Dyn(e) => LFieldName::Dyn(analyze(e, stack, taint)),
 		};
 
 		let (usage, frame_shape, body) = stack.in_object_scope(|stack| {
-			process_local_frame(&comp.locals, stack, taint, |stack, taint| {
+			process_local_frame(comp.locals, stack, taint, |stack, taint| {
 				let value = stack.in_using_closure(|stack| {
 					if let Some(params) = &comp.field.params {
 						analyze_function(
 							None,
-							&comp.field.name.span,
+							comp.field.name.span,
 							params,
 							&comp.field.value,
 							stack,
@@ -1919,7 +1948,7 @@ fn analyze_obj_comp(
 					name: field_name,
 					plus: comp.field.plus,
 					visibility: comp.field.visibility,
-					value: Rc::new(value),
+					value,
 				}
 			})
 		});
@@ -1928,11 +1957,11 @@ fn analyze_obj_comp(
 	let (usage, frame_shape, (locals, field)) = res.inner;
 	let this_slot = usage.this_used.then_some(LocalSlot(0));
 	LObjComp {
-		frame_shape: Rc::new(frame_shape),
+		frame_shape,
 		this: this_slot,
 		set_dollar: usage.set_dollar,
 		uses_super: usage.uses_super,
-		locals: Rc::new(locals),
+		locals,
 		field,
 		compspecs: res.compspecs,
 	}
@@ -1950,7 +1979,7 @@ fn analyze_arr_comp(
 	let (value_shape, value) = res.inner;
 	LExpr::ArrComp(Box::new(LArrComp {
 		value_shape,
-		value: Rc::new(value),
+		value,
 		compspecs: res.compspecs,
 	}))
 }
@@ -2065,7 +2094,7 @@ fn analyze_comp_specs<R>(
 
 				let mut alloc = FrameAlloc::new(stack);
 				let closure = alloc.push_locals_closure();
-				let Some((_, key_slot)) = alloc.define_local(data.key.clone(), None) else {
+				let Some((_, key_slot)) = alloc.define_local(data.key.into(), None) else {
 					stack.pop_closure(closure);
 					return go(
 						idx + 1,
@@ -2146,8 +2175,8 @@ struct CompSpecResult<R> {
 	compspecs: Vec<LCompSpec>,
 }
 
-pub fn analyze_root(expr: &Expr, ctx: Vec<(IStr, LocalId)>) -> AnalysisReport {
-	let mut stack = AnalysisStack::new();
+pub fn analyze_root(expr: &Expr, source: Source, ctx: Vec<(IStr, LocalId)>) -> AnalysisReport {
+	let mut stack = AnalysisStack::new(source);
 	for (name, id) in ctx {
 		stack.define_external_local(name, id);
 	}
@@ -2160,7 +2189,7 @@ pub fn analyze_root(expr: &Expr, ctx: Vec<(IStr, LocalId)>) -> AnalysisReport {
 	let closure = stack.push_root_closure(externals_count);
 
 	let mut taint = AnalysisResult::default();
-	let lir = analyze(expr, &mut stack, &mut taint);
+	let root = analyze(expr, &mut stack, &mut taint);
 
 	let root_shape = stack.pop_closure(closure);
 	debug_assert!(
@@ -2169,7 +2198,7 @@ pub fn analyze_root(expr: &Expr, ctx: Vec<(IStr, LocalId)>) -> AnalysisReport {
 	);
 
 	AnalysisReport {
-		lir,
+		code: stack.code.finish(stack.source, root),
 		root_shape,
 		root_analysis: taint,
 		diagnostics_list: stack.diagnostics,
@@ -2178,7 +2207,7 @@ pub fn analyze_root(expr: &Expr, ctx: Vec<(IStr, LocalId)>) -> AnalysisReport {
 }
 
 pub struct AnalysisReport {
-	pub lir: LExpr,
+	pub code: Code,
 	pub root_shape: ClosureShape,
 	pub root_analysis: AnalysisResult,
 	pub diagnostics_list: Vec<Diagnostic>,
@@ -2187,8 +2216,8 @@ pub struct AnalysisReport {
 
 /// Only useful for slot reference analysis
 pub trait LVisitor: Sized {
-	fn visit_lexpr(&mut self, e: &LExpr) {
-		visit_lexpr(self, e);
+	fn visit_lexpr(&mut self, code: &Code, e: ExprId) {
+		visit_lexpr(self, code, e);
 	}
 	fn visit_lslot(&mut self, _slot: LSlot) {}
 	fn visit_closure(&mut self, shape: &ClosureShape) {
@@ -2198,8 +2227,8 @@ pub trait LVisitor: Sized {
 	}
 }
 
-pub fn visit_lexpr<V: LVisitor>(v: &mut V, e: &LExpr) {
-	match e {
+pub fn visit_lexpr<V: LVisitor>(v: &mut V, code: &Code, e: ExprId) {
+	match code.expr(e) {
 		LExpr::Slot(s) => v.visit_lslot(*s),
 		LExpr::Trivial(_)
 		| LExpr::ArrConst(_)
@@ -2222,38 +2251,38 @@ pub fn visit_lexpr<V: LVisitor>(v: &mut V, e: &LExpr) {
 		}
 		LExpr::Obj(b) => visit_l_obj_body(v, b),
 		LExpr::ObjExtend(base, b) => {
-			v.visit_lexpr(base);
+			v.visit_lexpr(code, *base);
 			visit_l_obj_body(v, b);
 		}
-		LExpr::UnaryOp(_op, e) => v.visit_lexpr(e),
+		LExpr::UnaryOp(_op, e) => v.visit_lexpr(code, *e),
 		LExpr::BinaryOp { lhs, rhs, .. } => {
-			v.visit_lexpr(lhs);
-			v.visit_lexpr(rhs);
+			v.visit_lexpr(code, *lhs);
+			v.visit_lexpr(code, *rhs);
 		}
 		LExpr::AssertExpr { assert, rest } => {
-			v.visit_lexpr(&assert.cond.value);
-			if let Some(m) = &assert.message {
-				v.visit_lexpr(m);
+			v.visit_lexpr(code, assert.cond.value);
+			if let Some(m) = assert.message {
+				v.visit_lexpr(code, m);
 			}
-			v.visit_lexpr(rest);
+			v.visit_lexpr(code, *rest);
 		}
-		LExpr::Error(_, e) => v.visit_lexpr(e),
+		LExpr::Error(_, e) => v.visit_lexpr(code, *e),
 		LExpr::LocalExpr(l) => v.visit_closure(&l.frame_shape),
 		LExpr::Apply {
 			applicable, args, ..
 		} => {
-			v.visit_lexpr(applicable);
+			v.visit_lexpr(code, *applicable);
 			for u in &args.value.unnamed {
-				v.visit_lexpr(u);
+				v.visit_lexpr(code, *u);
 			}
 			for n in &args.value.values {
-				v.visit_lexpr(n);
+				v.visit_lexpr(code, *n);
 			}
 		}
 		LExpr::Index { indexable, parts } => {
-			v.visit_lexpr(indexable);
+			v.visit_lexpr(code, *indexable);
 			for p in parts {
-				v.visit_lexpr(&p.value);
+				v.visit_lexpr(code, p.value);
 			}
 		}
 		LExpr::Function(f) => v.visit_closure(&f.body_shape),
@@ -2262,22 +2291,22 @@ pub fn visit_lexpr<V: LVisitor>(v: &mut V, e: &LExpr) {
 			cond_then,
 			cond_else,
 		} => {
-			v.visit_lexpr(cond);
-			v.visit_lexpr(cond_then);
+			v.visit_lexpr(code, *cond);
+			v.visit_lexpr(code, *cond_then);
 			if let Some(e) = cond_else {
-				v.visit_lexpr(e);
+				v.visit_lexpr(code, *e);
 			}
 		}
 		LExpr::Slice(s) => {
-			v.visit_lexpr(&s.value);
-			if let Some(e) = &s.start {
-				v.visit_lexpr(e);
+			v.visit_lexpr(code, s.value);
+			if let Some(e) = s.start {
+				v.visit_lexpr(code, e);
 			}
-			if let Some(e) = &s.end {
-				v.visit_lexpr(e);
+			if let Some(e) = s.end {
+				v.visit_lexpr(code, e);
 			}
-			if let Some(e) = &s.step {
-				v.visit_lexpr(e);
+			if let Some(e) = s.step {
+				v.visit_lexpr(code, e);
 			}
 		}
 	}
@@ -2353,8 +2382,9 @@ mod tests {
 		glob!("analysis_tests/*.jsonnet", |path| {
 			let code = fs::read_to_string(path).expect("read test file");
 			let src = Source::new_virtual("<test>".into(), code.clone().into());
-			let expr = crate::parse_jsonnet(&code, src.clone()).expect("parse");
-			let report = analyze_root(&expr, Vec::new());
+			let arena = bumpalo::Bump::new();
+			let expr = crate::parse_jsonnet(&code, &src, &arena).expect("parse");
+			let report = analyze_root(&expr, src.clone(), Vec::new());
 
 			let diagnostics = render_diagnostics(src.code(), &report.diagnostics_list);
 			// Strip ANSI escapes from diagnostics so snapshots are readable.
@@ -2366,7 +2396,7 @@ mod tests {
 				fmt_depth(report.root_analysis.local_dependent_depth),
 				report.errored,
 				diagnostics,
-				report.lir,
+				report.code.debug_root(),
 			);
 			assert_snapshot!(rendered);
 		});

@@ -1,6 +1,7 @@
 {
   lib,
   craneLib,
+  windows,
   targetTriple,
   withExperimentalFeatures ? false,
 }:
@@ -16,7 +17,9 @@ craneLib.buildPackage {
   version = "current${optionalString withExperimentalFeatures "-experimental"}";
   strictDeps = true;
 
-  cargoExtraArgs = "--locked ${optionalString withExperimentalFeatures "--features=experimental"} --target=${targetTriple}";
+  buildInputs = [ windows.pthreads ];
+
+  cargoExtraArgs = "--locked --features=jrb/aws-lc-rs${optionalString withExperimentalFeatures ",experimental"} --target=${targetTriple}";
 
   doNotPostBuildInstallCargoBinaries = true;
   installPhaseCommand = ''

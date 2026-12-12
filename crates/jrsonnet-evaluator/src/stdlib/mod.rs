@@ -2,20 +2,27 @@
 #![allow(clippy::unnecessary_wraps)]
 
 use format::{format_arr, format_obj};
+use jrsonnet_gc::Scope;
 
-use crate::{Result, Val, function::CallLocation, in_frame};
+use crate::{LocalVal, Result, function::CallLocation, in_frame};
 
 pub mod format;
 
-pub fn std_format(str: &str, vals: Val) -> Result<String> {
+pub fn std_format<'s>(s: &mut Scope<'s>, str: &str, vals: LocalVal<'s>) -> Result<String> {
 	in_frame(
 		CallLocation::native(),
 		|| format!("std.format of {str}"),
 		|| {
 			Ok(match vals {
-				Val::Arr(vals) => format_arr(str, &vals.iter().collect::<Result<Vec<_>>>()?)?,
-				Val::Obj(obj) => format_obj(str, &obj)?,
-				o => format_arr(str, &[o])?,
+				LocalVal::Arr(vals) => {
+					let mut items = Vec::with_capacity(vals.len());
+					for i in 0..vals.len32() {
+						items.push(vals.get32(s, i)?.expect("in bounds"));
+					}
+					format_arr(s, str, &items)?
+				}
+				LocalVal::Obj(obj) => format_obj(s, str, obj)?,
+				o => format_arr(s, str, &[o])?,
 			})
 		},
 	)

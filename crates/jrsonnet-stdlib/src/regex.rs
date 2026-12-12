@@ -2,17 +2,17 @@ use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 
 use ::regex::Regex;
 use jrsonnet_evaluator::{
-	IStr, ObjValue, ObjValueBuilder,
+	LocalObj, LocalObjBuilder,
 	error::{ErrorKind::*, Result},
 	rustc_hash::FxBuildHasher,
 	typed::{IntoUntyped, Typed},
 	val::StrValue,
 };
-use jrsonnet_gcmodule::Acyclic;
+use jrsonnet_gc::{IStr, Scope};
 use jrsonnet_macros::builtin;
 use lru::LruCache;
 
-#[derive(Acyclic)]
+#[derive(Clone)]
 pub struct RegexCacheInner {
 	cache: RefCell<LruCache<IStr, Rc<Regex>, FxBuildHasher>>,
 }
@@ -26,6 +26,7 @@ impl Default for RegexCacheInner {
 		}
 	}
 }
+jrsonnet_gc::unsafe_leaf!(RegexCacheInner);
 pub type RegexCache = Rc<RegexCacheInner>;
 impl RegexCacheInner {
 	fn parse(&self, pattern: IStr) -> Result<Rc<Regex>> {
@@ -42,16 +43,20 @@ impl RegexCacheInner {
 }
 
 #[derive(Typed, IntoUntyped)]
-pub struct RegexMatch {
+pub struct RegexMatch<'s> {
 	string: IStr,
 	captures: Vec<IStr>,
 	#[typed(rename = "namedCaptures")]
-	named_captures: ObjValue,
+	named_captures: LocalObj<'s>,
 }
 
-fn regex_match_inner(regex: &Regex, str: String) -> Result<Option<RegexMatch>> {
+fn regex_match_inner<'s>(
+	s: &mut Scope<'s>,
+	regex: &Regex,
+	str: String,
+) -> Result<Option<RegexMatch<'s>>> {
 	let mut captures = Vec::with_capacity(regex.captures_len());
-	let mut named_captures = ObjValueBuilder::with_capacity(regex.capture_names().len());
+	let mut named_captures = LocalObjBuilder::with_capacity(regex.capture_names().len());
 
 	let Some(captured) = regex.captures(&str) else {
 		return Ok(None);
@@ -76,34 +81,36 @@ fn regex_match_inner(regex: &Regex, str: String) -> Result<Option<RegexMatch>> {
 
 	Ok(Some(RegexMatch {
 		string: captured.get(0).expect("regex matched").as_str().into(),
-		named_captures: named_captures.build(),
+		named_captures: named_captures.build(s),
 		captures,
 	}))
 }
 
 #[builtin(fields(
-    cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
-pub fn builtin_regex_partial_match(
+pub fn builtin_regex_partial_match<'s>(
 	this: &builtin_regex_partial_match,
+	s: &mut Scope<'s>,
 	pattern: IStr,
 	str: String,
-) -> Result<Option<RegexMatch>> {
+) -> Result<Option<RegexMatch<'s>>> {
 	let regex = this.cache.parse(pattern)?;
-	regex_match_inner(&regex, str)
+	regex_match_inner(s, &regex, str)
 }
 
 #[builtin(fields(
-    cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
-pub fn builtin_regex_full_match(
+pub fn builtin_regex_full_match<'s>(
 	this: &builtin_regex_full_match,
+	s: &mut Scope<'s>,
 	pattern: StrValue,
 	str: String,
-) -> Result<Option<RegexMatch>> {
+) -> Result<Option<RegexMatch<'s>>> {
 	let pattern = format!("^{pattern}$").into();
 	let regex = this.cache.parse(pattern)?;
-	regex_match_inner(&regex, str)
+	regex_match_inner(s, &regex, str)
 }
 
 #[builtin]
@@ -112,7 +119,7 @@ pub fn builtin_regex_quote_meta(pattern: String) -> String {
 }
 
 #[builtin(fields(
-    cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
 pub fn builtin_regex_replace(
 	this: &builtin_regex_replace,
@@ -126,7 +133,7 @@ pub fn builtin_regex_replace(
 }
 
 #[builtin(fields(
-    cache: RegexCache,
+    #[gc(leaf)] cache: RegexCache,
 ))]
 pub fn builtin_regex_global_replace(
 	this: &builtin_regex_global_replace,

@@ -1,0 +1,8 @@
+error: lifetime may not live long enough
+ --> tests/ui/heap_scope_returns_local.rs:5:25
+  |
+5 |     let l = heap.scope(|s| s.alloc(1u32));
+  |                         -- ^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'2`
+  |                         ||
+  |                         |return type of closure is Local<'2, u32>
+  |                         has type `&mut jrsonnet_gc::Scope<'1>`

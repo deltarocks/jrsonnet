@@ -1,0 +1,40 @@
+---
+source: tests/tests/golden.rs
+expression: result
+input_file: tests/golden/computed_strings.jsonnet
+---
+{
+    "as_key": {
+        "k2_new": 1
+    },
+    "char_at": "c",
+    "cmp": [
+        true,
+        false
+    ],
+    "eq_loose_flat": true,
+    "eq_loose_loose": true,
+    "eq_tree": true,
+    "fields": [
+        "f1",
+        "f2"
+    ],
+    "fmt": "k2-k2",
+    "get": "default",
+    "has_all": true,
+    "has_hit": true,
+    "has_miss": false,
+    "in_hit": true,
+    "in_miss": false,
+    "index": 2,
+    "index_twice": [
+        2,
+        2
+    ],
+    "len": 6,
+    "ne": false,
+    "set": [
+        "a1",
+        "b1"
+    ]
+}

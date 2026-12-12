@@ -25,6 +25,7 @@ experimental = [
 ]
 # Use mimalloc as allocator
 mimalloc = ["dep:mimalloc"]
+mmtk = ["jrsonnet-evaluator/mmtk"]
 # Experimental feature, which allows to preserve order of object fields
 exp-preserve-order = [
   "jrsonnet-evaluator/exp-preserve-order",
@@ -49,7 +50,6 @@ exp-apply = []
 [dependencies]
 jrsonnet-evaluator.workspace = true
 jrsonnet-cli.workspace = true
-jrsonnet-gcmodule.workspace = true
 
 mimalloc = { workspace = true, optional = true }
 thiserror.workspace = true

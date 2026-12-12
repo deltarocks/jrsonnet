@@ -18,7 +18,7 @@ craneLib.buildPackage {
   version = "current${optionalString withExperimentalFeatures "-experimental"}";
   strictDeps = true;
 
-  cargoExtraArgs = "--locked --features=mimalloc${optionalString withExperimentalFeatures ",experimental"} --target=${targetTriple}";
+  cargoExtraArgs = "--locked --features=mimalloc,jrb/aws-lc-rs${optionalString withExperimentalFeatures ",experimental"} --target=${targetTriple}";
 
   "CC_${targetEnv}" = "${muslCC}/bin/${muslCC.targetPrefix}cc";
   "CARGO_TARGET_${lib.toUpper targetEnv}_LINKER" = "${muslCC}/bin/${muslCC.targetPrefix}cc";

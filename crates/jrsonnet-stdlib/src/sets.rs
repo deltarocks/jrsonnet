@@ -1,21 +1,29 @@
 use std::cmp::Ordering;
 
-use jrsonnet_evaluator::{Result, Thunk, Val, function::builtin, val::ArrValue};
+use jrsonnet_evaluator::{LocalVal, Result, Thunk, function::builtin, val::LocalArr};
+use jrsonnet_gc::{Scope, scope};
 
 use crate::keyf::KeyF;
 
 #[builtin]
 #[allow(non_snake_case)]
-pub fn builtin_set_member(x: Thunk<Val>, arr: ArrValue, #[default] keyF: KeyF) -> Result<bool> {
+pub fn builtin_set_member<'s>(
+	s: &mut Scope<'s>,
+	x: Thunk<'s>,
+	arr: LocalArr<'s>,
+	#[default] keyF: KeyF<'s>,
+) -> Result<bool> {
 	let mut low = 0;
 	let mut high = arr.len32();
 
-	let x = keyF.eval(x)?;
+	let x = keyF.eval(s, x)?;
 
 	while low < high {
 		let middle = u32::midpoint(high, low);
-		let comp = keyF.eval(arr.get_lazy32(middle).expect("in bounds"))?;
-		match Val::try_cmp(&comp, &x)? {
+		scope!(let c, s);
+		let item = arr.get_lazy32(c, middle).expect("in bounds");
+		let comp = keyF.eval(c, item)?;
+		match LocalVal::try_cmp(c, &comp, &x)? {
 			Ordering::Less => low = middle + 1,
 			Ordering::Equal => return Ok(true),
 			Ordering::Greater => high = middle,
@@ -24,40 +32,49 @@ pub fn builtin_set_member(x: Thunk<Val>, arr: ArrValue, #[default] keyF: KeyF) -
 	Ok(false)
 }
 
+fn keyed<'s>(
+	s: &mut Scope<'s>,
+	keyf: &KeyF<'s>,
+	arr: LocalArr<'s>,
+	i: u32,
+) -> Result<Option<(Thunk<'s>, LocalVal<'s>)>> {
+	let Some(value) = arr.get_lazy32(s, i) else {
+		return Ok(None);
+	};
+	let key = keyf.eval(s, value.clone())?;
+	Ok(Some((value, key)))
+}
+
 #[builtin]
-#[allow(non_snake_case, clippy::redundant_closure)]
-pub fn builtin_set_inter(
-	a: ArrValue,
-	b: ArrValue,
-	#[default] keyF: KeyF,
-) -> Result<Vec<Thunk<Val>>> {
-	let mut a = a.iter_lazy();
-	let mut b = b.iter_lazy();
-
-	let keyF = |v| keyF.eval(v);
-
-	let mut av = a.next();
-	let mut bv = b.next();
-	let mut ak = av.clone().map(keyF).transpose()?;
-	let mut bk = bv.map(keyF).transpose()?;
+#[allow(non_snake_case)]
+pub fn builtin_set_inter<'s>(
+	s: &mut Scope<'s>,
+	a: LocalArr<'s>,
+	b: LocalArr<'s>,
+	#[default] keyF: KeyF<'s>,
+) -> Result<Vec<Thunk<'s>>> {
+	let mut ai = 0;
+	let mut bi = 0;
+	let mut ac = keyed(s, &keyF, a, ai)?;
+	let mut bc = keyed(s, &keyF, b, bi)?;
 
 	let mut out = Vec::new();
-	while let (Some(ac), Some(bc)) = (&ak, &bk) {
-		match Val::try_cmp(ac, bc)? {
+	while let (Some((av, ak)), Some((_, bk))) = (&ac, &bc) {
+		match LocalVal::try_cmp(s, ak, bk)? {
 			Ordering::Less => {
-				av = a.next();
-				ak = av.clone().map(keyF).transpose()?;
+				ai += 1;
+				ac = keyed(s, &keyF, a, ai)?;
 			}
 			Ordering::Greater => {
-				bv = b.next();
-				bk = bv.map(keyF).transpose()?;
+				bi += 1;
+				bc = keyed(s, &keyF, b, bi)?;
 			}
 			Ordering::Equal => {
-				out.push(av.clone().expect("ak != None => av != None"));
-				av = a.next();
-				ak = av.clone().map(keyF).transpose()?;
-				bv = b.next();
-				bk = bv.map(keyF).transpose()?;
+				out.push(av.clone());
+				ai += 1;
+				ac = keyed(s, &keyF, a, ai)?;
+				bi += 1;
+				bc = keyed(s, &keyF, b, bi)?;
 			}
 		}
 	}
@@ -65,103 +82,95 @@ pub fn builtin_set_inter(
 }
 
 #[builtin]
-#[allow(non_snake_case, clippy::redundant_closure)]
-pub fn builtin_set_diff(
-	a: ArrValue,
-	b: ArrValue,
-	#[default] keyF: KeyF,
-) -> Result<Vec<Thunk<Val>>> {
-	let mut a = a.iter_lazy();
-	let mut b = b.iter_lazy();
-
-	let keyF = |v| keyF.eval(v);
-
-	let mut av = a.next();
-	let mut bv = b.next();
-	let mut ak = av.clone().map(keyF).transpose()?;
-	let mut bk = bv.map(keyF).transpose()?;
+#[allow(non_snake_case)]
+pub fn builtin_set_diff<'s>(
+	s: &mut Scope<'s>,
+	a: LocalArr<'s>,
+	b: LocalArr<'s>,
+	#[default] keyF: KeyF<'s>,
+) -> Result<Vec<Thunk<'s>>> {
+	let mut ai = 0;
+	let mut bi = 0;
+	let mut ac = keyed(s, &keyF, a, ai)?;
+	let mut bc = keyed(s, &keyF, b, bi)?;
 
 	let mut out = Vec::new();
-	while let (Some(ac), Some(bc)) = (&ak, &bk) {
-		match Val::try_cmp(ac, bc)? {
+	while let (Some((av, ak)), Some((_, bk))) = (&ac, &bc) {
+		match LocalVal::try_cmp(s, ak, bk)? {
 			Ordering::Less => {
 				// In a, but not in b
-				out.push(av.clone().expect("ak != None"));
-				av = a.next();
-				ak = av.clone().map(keyF).transpose()?;
+				out.push(av.clone());
+				ai += 1;
+				ac = keyed(s, &keyF, a, ai)?;
 			}
 			Ordering::Greater => {
-				bv = b.next();
-				bk = bv.map(keyF).transpose()?;
+				bi += 1;
+				bc = keyed(s, &keyF, b, bi)?;
 			}
 			Ordering::Equal => {
-				av = a.next();
-				ak = av.clone().map(keyF).transpose()?;
-				bv = b.next();
-				bk = bv.map(keyF).transpose()?;
+				ai += 1;
+				ac = keyed(s, &keyF, a, ai)?;
+				bi += 1;
+				bc = keyed(s, &keyF, b, bi)?;
 			}
 		}
 	}
-	while let Some(_ac) = &ak {
+	while let Some((av, _)) = &ac {
 		// In a, but not in b
-		out.push(av.clone().expect("ak != None"));
-		av = a.next();
-		ak = av.clone().map(keyF).transpose()?;
+		out.push(av.clone());
+		ai += 1;
+		ac = keyed(s, &keyF, a, ai)?;
 	}
 	Ok(out)
 }
 
 #[builtin]
-#[allow(non_snake_case, clippy::redundant_closure)]
-pub fn builtin_set_union(
-	a: ArrValue,
-	b: ArrValue,
-	#[default] keyF: KeyF,
-) -> Result<Vec<Thunk<Val>>> {
-	let mut a = a.iter_lazy();
-	let mut b = b.iter_lazy();
-
-	let keyF = |v| keyF.eval(v);
-
-	let mut av = a.next();
-	let mut bv = b.next();
-	let mut ak = av.clone().map(keyF).transpose()?;
-	let mut bk = bv.clone().map(keyF).transpose()?;
+#[allow(non_snake_case)]
+pub fn builtin_set_union<'s>(
+	s: &mut Scope<'s>,
+	a: LocalArr<'s>,
+	b: LocalArr<'s>,
+	#[default] keyF: KeyF<'s>,
+) -> Result<Vec<Thunk<'s>>> {
+	let mut ai = 0;
+	let mut bi = 0;
+	let mut ac = keyed(s, &keyF, a, ai)?;
+	let mut bc = keyed(s, &keyF, b, bi)?;
 
 	let mut out = Vec::new();
-	while let (Some(ac), Some(bc)) = (&ak, &bk) {
-		match Val::try_cmp(ac, bc)? {
+	while let (Some((av, ak)), Some((bv, bk))) = (&ac, &bc) {
+		match LocalVal::try_cmp(s, ak, bk)? {
 			Ordering::Less => {
-				out.push(av.clone().expect("ak != None"));
-				av = a.next();
-				ak = av.clone().map(keyF).transpose()?;
+				out.push(av.clone());
+				ai += 1;
+				ac = keyed(s, &keyF, a, ai)?;
 			}
 			Ordering::Greater => {
-				out.push(bv.clone().expect("bk != None"));
-				bv = b.next();
-				bk = bv.clone().map(keyF).transpose()?;
+				out.push(bv.clone());
+				bi += 1;
+				bc = keyed(s, &keyF, b, bi)?;
 			}
 			Ordering::Equal => {
 				// NOTE: order matters, values in `a` win
-				out.push(av.clone().expect("ak != None"));
-				av = a.next();
-				ak = av.clone().map(keyF).transpose()?;
-				bv = b.next();
-				bk = bv.clone().map(keyF).transpose()?;
+				out.push(av.clone());
+				ai += 1;
+				ac = keyed(s, &keyF, a, ai)?;
+				bi += 1;
+				bc = keyed(s, &keyF, b, bi)?;
 			}
 		}
 	}
 	// a.len() > b.len()
-	while let Some(_ac) = &ak {
-		out.push(av.clone().expect("ak != None"));
-		av = a.next();
-		ak = av.clone().map(keyF).transpose()?;
+	while let Some((av, _)) = &ac {
+		out.push(av.clone());
+		ai += 1;
+		ac = keyed(s, &keyF, a, ai)?;
 	}
 	// b.len() > a.len()
-	while let Some(_bc) = &bk {
-		out.push(bv.clone().expect("ak != None"));
-		bv = b.next();
-		bk = bv.clone().map(keyF).transpose()?;
+	while let Some((bv, _)) = &bc {
+		out.push(bv.clone());
+		bi += 1;
+		bc = keyed(s, &keyF, b, bi)?;
 	}
 	Ok(out)
 }

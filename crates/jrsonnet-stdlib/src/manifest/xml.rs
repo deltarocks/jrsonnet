@@ -1,9 +1,10 @@
 use jrsonnet_evaluator::{
-	Either, ObjValue, Result, ResultExt, Val, bail, in_description_frame,
+	Either, LocalObj, LocalVal, Result, ResultExt, bail, in_description_frame,
 	manifest::{ManifestFormat, ToStringFormat},
 	typed::{ComplexValType, Either2, FromUntyped, Typed, ValType},
-	val::ArrValue,
+	val::LocalArr,
 };
+use jrsonnet_gc::{Scope, scope};
 
 pub struct XmlJsonmlFormat {
 	force_closing: bool,
@@ -21,20 +22,20 @@ impl XmlJsonmlFormat {
 	}
 }
 
-enum JSONMLValue {
+enum JSONMLValue<'s> {
 	Tag {
 		tag: String,
-		attrs: ObjValue,
-		children: Vec<JSONMLValue>,
+		attrs: LocalObj<'s>,
+		children: Vec<JSONMLValue<'s>>,
 	},
 	String(String),
 }
-impl Typed for JSONMLValue {
+impl Typed for JSONMLValue<'_> {
 	const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Arr);
 }
-impl FromUntyped for JSONMLValue {
-	fn from_untyped(untyped: Val) -> Result<Self> {
-		let val = <Either![ArrValue, String]>::from_untyped(untyped)
+impl<'s> FromUntyped<'s> for JSONMLValue<'s> {
+	fn from_untyped(s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self> {
+		let val = <Either![LocalArr<'s>, String]>::from_untyped(s, untyped)
 			.description("parsing JSONML value (an array or string)")?;
 		let arr = match val {
 			Either2::A(a) => a,
@@ -43,46 +44,56 @@ impl FromUntyped for JSONMLValue {
 		if arr.is_empty() {
 			bail!("JSONML value should have tag (array length should be >=1)");
 		}
-		let tag = String::from_untyped(
-			arr.get32(0)
-				.description("getting JSONML tag")?
-				.expect("length checked"),
-		)
-		.description("parsing JSONML tag")?;
+		let tag = arr
+			.get32(s, 0)
+			.description("getting JSONML tag")?
+			.expect("length checked");
+		let tag = String::from_untyped(s, tag).description("parsing JSONML tag")?;
 
 		let (has_attrs, attrs) = if arr.len32() >= 2 {
 			let maybe_attrs = arr
-				.get32(1)
+				.get32(s, 1)
 				.with_description(|| "getting JSONML attrs")?
 				.expect("length checked");
-			if let Val::Obj(attrs) = maybe_attrs {
+			if let LocalVal::Obj(attrs) = maybe_attrs {
 				(true, attrs)
 			} else {
-				(false, ObjValue::empty())
+				(false, LocalObj::empty(s))
 			}
 		} else {
-			(false, ObjValue::empty())
+			(false, LocalObj::empty(s))
 		};
+		let children = arr.slice(s, if has_attrs { 2 } else { 1 }..);
 		Ok(Self::Tag {
 			tag,
 			attrs,
 			children: in_description_frame(
 				|| "parsing children".to_owned(),
-				|| FromUntyped::from_untyped(Val::Arr(arr.slice(if has_attrs { 2 } else { 1 }..))),
+				|| FromUntyped::from_untyped(s, LocalVal::Arr(children)),
 			)?,
 		})
 	}
 }
 
 impl ManifestFormat for XmlJsonmlFormat {
-	fn manifest_buf(&self, val: &Val, buf: &mut String) -> Result<()> {
-		let val =
-			JSONMLValue::from_untyped(val.clone()).with_description(|| "parsing JSONML value")?;
-		manifest_jsonml(&val, buf, self)
+	fn manifest_buf<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		val: &LocalVal<'s>,
+		buf: &mut String,
+	) -> Result<()> {
+		let val = JSONMLValue::from_untyped(s, val.clone())
+			.with_description(|| "parsing JSONML value")?;
+		manifest_jsonml(s, &val, buf, self)
 	}
 }
 
-fn manifest_jsonml(v: &JSONMLValue, buf: &mut String, opts: &XmlJsonmlFormat) -> Result<()> {
+fn manifest_jsonml<'s>(
+	s: &mut Scope<'s>,
+	v: &JSONMLValue<'s>,
+	buf: &mut String,
+	opts: &XmlJsonmlFormat,
+) -> Result<()> {
 	match v {
 		JSONMLValue::Tag {
 			tag,
@@ -92,8 +103,9 @@ fn manifest_jsonml(v: &JSONMLValue, buf: &mut String, opts: &XmlJsonmlFormat) ->
 			let has_children = !children.is_empty();
 			buf.push('<');
 			buf.push_str(tag);
-			attrs.run_assertions()?;
-			for (key, value) in attrs.iter(
+			attrs.run_assertions(s)?;
+			for key in attrs.fields(
+				s,
 				// Not much sense to preserve order here
 				#[cfg(feature = "exp-preserve-order")]
 				false,
@@ -102,11 +114,14 @@ fn manifest_jsonml(v: &JSONMLValue, buf: &mut String, opts: &XmlJsonmlFormat) ->
 				buf.push_str(&key);
 				buf.push('=');
 				buf.push('"');
-				let value = value?;
-				let value = if let Val::Str(s) = value {
-					s.to_string()
+				scope!(let c, s);
+				let value = attrs
+					.get(c, key)?
+					.expect("iterating over keys, field exists");
+				let value = if let LocalVal::Str(str) = value {
+					str.to_string()
 				} else {
-					ToStringFormat.manifest(&value)?
+					ToStringFormat.manifest(c, &value)?
 				};
 				escape_string_xml_buf(&value, buf);
 				buf.push('"');
@@ -116,7 +131,7 @@ fn manifest_jsonml(v: &JSONMLValue, buf: &mut String, opts: &XmlJsonmlFormat) ->
 			}
 			buf.push('>');
 			for child in children {
-				manifest_jsonml(child, buf, opts)?;
+				manifest_jsonml(s, child, buf, opts)?;
 			}
 			if has_children || opts.force_closing {
 				buf.push('<');

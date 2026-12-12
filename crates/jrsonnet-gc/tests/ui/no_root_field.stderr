@@ -1,0 +1,24 @@
+error[E0277]: `NoRoot` can't be copied out of the gc heap
+ --> tests/ui/no_root_field.rs:9:5
+  |
+9 |     c: GcCell<NoRoot>,
+  |        ^^^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `RootClone` is not implemented for `NoRoot`
+ --> tests/ui/no_root_field.rs:5:1
+  |
+5 | struct NoRoot(u32);
+  | ^^^^^^^^^^^^^
+  = note: `#[gc(no_root)]` types don't implement `RootClone`; types containing them must be `#[gc(no_root)]` too
+  = note: `#[derive(Leaf)]` implements `RootClone` only for `Clone` types
+  = help: the following other types implement trait `RootClone`:
+            ()
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+            (A, B, C, D, E, F, G, H)
+          and $N others
+  = note: required for `jrsonnet_gc::GcCell<NoRoot>` to implement `RootClone`

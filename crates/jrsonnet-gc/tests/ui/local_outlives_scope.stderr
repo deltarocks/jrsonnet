@@ -1,0 +1,13 @@
+error[E0716]: temporary value dropped while borrowed
+  --> tests/ui/local_outlives_scope.rs:7:3
+   |
+ 7 |         scope!(let s, &mut heap);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+ 8 |         l = s.alloc(1u32);
+ 9 |     }
+   |     - temporary value is freed at the end of this statement
+10 |     assert_eq!(*l, 1);
+   |                 - borrow later used here
+   |
+   = note: consider using a `let` binding to create a longer lived value
+   = note: this error originates in the macro `scope` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,15 +1,14 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1184
 expression: v
-input_file: crates/jrsonnet-peg-parser/src/tests/slice.jsonnet
+input_file: crates/jrsonnet-ir-parser/src/tests/slice.jsonnet
 ---
 Arr(
     [
         Slice(
             Slice {
                 value: Var(
-                    "a" from virtual:<test>:2-3,
+                    "a" from 2-3,
                 ),
                 slice: SliceDesc {
                     start: Some(
@@ -17,7 +16,7 @@ Arr(
                             Num(
                                 1.0,
                             ),
-                        ) from virtual:<test>:4-5,
+                        ) from 4-5,
                     ),
                     end: None,
                     step: None,
@@ -27,7 +26,7 @@ Arr(
         Slice(
             Slice {
                 value: Var(
-                    "a" from virtual:<test>:9-10,
+                    "a" from 9-10,
                 ),
                 slice: SliceDesc {
                     start: Some(
@@ -35,7 +34,7 @@ Arr(
                             Num(
                                 1.0,
                             ),
-                        ) from virtual:<test>:11-12,
+                        ) from 11-12,
                     ),
                     end: None,
                     step: None,
@@ -45,7 +44,7 @@ Arr(
         Slice(
             Slice {
                 value: Var(
-                    "a" from virtual:<test>:17-18,
+                    "a" from 17-18,
                 ),
                 slice: SliceDesc {
                     start: None,
@@ -54,7 +53,7 @@ Arr(
                             Num(
                                 1.0,
                             ),
-                        ) from virtual:<test>:20-21,
+                        ) from 20-21,
                     ),
                     step: None,
                 },
@@ -63,7 +62,7 @@ Arr(
         Slice(
             Slice {
                 value: Var(
-                    "a" from virtual:<test>:25-26,
+                    "a" from 25-26,
                 ),
                 slice: SliceDesc {
                     start: None,
@@ -73,7 +72,7 @@ Arr(
                             Num(
                                 1.0,
                             ),
-                        ) from virtual:<test>:29-30,
+                        ) from 29-30,
                     ),
                 },
             },
@@ -81,7 +80,7 @@ Arr(
         Slice(
             Slice {
                 value: Var(
-                    "str" from virtual:<test>:33-36,
+                    "str" from 33-36,
                 ),
                 slice: SliceDesc {
                     start: None,
@@ -89,7 +88,7 @@ Arr(
                         BinaryOp(
                             BinaryOp {
                                 lhs: Var(
-                                    "len" from virtual:<test>:38-41,
+                                    "len" from 38-41,
                                 ),
                                 op: Sub,
                                 rhs: Trivial(
@@ -98,7 +97,7 @@ Arr(
                                     ),
                                 ),
                             },
-                        ) from virtual:<test>:38-45,
+                        ) from 38-45,
                     ),
                     step: None,
                 },

@@ -1,0 +1,18 @@
+error[E0277]: `dyn Shape` is not a gc trait object
+  --> tests/ui/dyn_unregistered.rs:18:25
+   |
+18 |         let _ = s.alloc_dyn::<dyn Shape, _>(Square(1));
+   |                   ---------   ^^^^^^^^^ the trait `DynCoerce<_>` is not implemented for `dyn Shape`
+   |                   |
+   |                   required by a bound introduced by this call
+   |
+   = note: register it with `gc_dyn!(dyn Shape)`
+note: required by a bound in `jrsonnet_gc::Scope::<'s>::alloc_dyn`
+  --> src/scope.rs
+   |
+   | impl<'s> Scope<'s> {
+...
+   |     pub fn alloc_dyn<'r, D, R>(&mut self, value: R) -> Local<'s, D>
+...
+   |         D: ?Sized + DynCoerce<R::Heap>,
+   |                     ^^^^^^^^^^^^^^^^^^ required by this bound in `Scope::<'s>::alloc_dyn`

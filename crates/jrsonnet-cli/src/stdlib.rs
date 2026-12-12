@@ -99,27 +99,25 @@ impl StdOpts {
 		}
 		let ctx = ContextInitializer::new(PathResolver::new_cwd_fallback());
 		for ext in &self.ext_str {
-			ctx.settings_mut().ext_vars.insert(
+			ctx.add_ext_tla(
 				ext.name.as_str().into(),
 				TlaArg::String(ext.value.as_str().into()),
 			);
 		}
 		for ext in &self.ext_str_file {
-			ctx.settings_mut().ext_vars.insert(
+			ctx.add_ext_tla(
 				ext.name.as_str().into(),
 				TlaArg::ImportStr(ext.path.clone()),
 			);
 		}
 		for ext in &self.ext_code {
-			ctx.settings_mut().ext_vars.insert(
+			ctx.add_ext_tla(
 				ext.name.as_str().into(),
 				TlaArg::InlineCode(ext.value.clone()),
 			);
 		}
 		for ext in &self.ext_code_file {
-			ctx.settings_mut()
-				.ext_vars
-				.insert(ext.name.as_str().into(), TlaArg::Import(ext.path.clone()));
+			ctx.add_ext_tla(ext.name.as_str().into(), TlaArg::Import(ext.path.clone()));
 		}
 		Ok(Some(ctx))
 	}

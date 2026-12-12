@@ -6,10 +6,11 @@ mod yaml;
 
 pub use ini::IniFormat;
 use jrsonnet_evaluator::{
-	IStr, ObjValue, Result, Val,
+	LocalObj, LocalVal, Result,
 	function::builtin,
 	manifest::{JsonFormat, YamlStreamFormat, escape_string_json},
 };
+use jrsonnet_gc::{IStr, Scope};
 pub use python::{PythonFormat, PythonVarsFormat};
 pub use toml::TomlFormat;
 pub use xml::XmlJsonmlFormat;
@@ -26,8 +27,9 @@ pub fn builtin_escape_string_python(str: IStr) -> Result<String> {
 }
 
 #[builtin]
-pub fn builtin_manifest_json_ex(
-	value: Val,
+pub fn builtin_manifest_json_ex<'s>(
+	s: &mut Scope<'s>,
+	value: LocalVal<'s>,
 	indent: String,
 	newline: Option<IStr>,
 	key_val_sep: Option<IStr>,
@@ -38,24 +40,29 @@ pub fn builtin_manifest_json_ex(
 ) -> Result<String> {
 	let newline = newline.as_deref().unwrap_or("\n");
 	let key_val_sep = key_val_sep.as_deref().unwrap_or(": ");
-	value.manifest(JsonFormat::std_to_json(
-		indent,
-		newline,
-		key_val_sep,
-		#[cfg(feature = "exp-preserve-order")]
-		preserve_order,
-	))
+	value.manifest(
+		s,
+		JsonFormat::std_to_json(
+			indent,
+			newline,
+			key_val_sep,
+			#[cfg(feature = "exp-preserve-order")]
+			preserve_order,
+		),
+	)
 }
 
 #[builtin]
-pub fn builtin_manifest_json(
-	value: Val,
+pub fn builtin_manifest_json<'s>(
+	s: &mut Scope<'s>,
+	value: LocalVal<'s>,
 
 	#[default(false)]
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
 	builtin_manifest_json_ex(
+		s,
 		value,
 		"    ".to_owned(),
 		None,
@@ -66,22 +73,27 @@ pub fn builtin_manifest_json(
 }
 
 #[builtin]
-pub fn builtin_manifest_json_minified(
-	value: Val,
+pub fn builtin_manifest_json_minified<'s>(
+	s: &mut Scope<'s>,
+	value: LocalVal<'s>,
 
 	#[default(false)]
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
-	value.manifest(JsonFormat::minify(
-		#[cfg(feature = "exp-preserve-order")]
-		preserve_order,
-	))
+	value.manifest(
+		s,
+		JsonFormat::minify(
+			#[cfg(feature = "exp-preserve-order")]
+			preserve_order,
+		),
+	)
 }
 
 #[builtin]
-pub fn builtin_manifest_yaml_doc(
-	value: Val,
+pub fn builtin_manifest_yaml_doc<'s>(
+	s: &mut Scope<'s>,
+	value: LocalVal<'s>,
 	#[default(false)] indent_array_in_object: bool,
 	#[default(true)] quote_keys: bool,
 
@@ -89,18 +101,22 @@ pub fn builtin_manifest_yaml_doc(
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
-	value.manifest(YamlFormat::std_to_yaml(
-		indent_array_in_object,
-		quote_keys,
-		#[cfg(feature = "exp-preserve-order")]
-		preserve_order,
-	))
+	value.manifest(
+		s,
+		YamlFormat::std_to_yaml(
+			indent_array_in_object,
+			quote_keys,
+			#[cfg(feature = "exp-preserve-order")]
+			preserve_order,
+		),
+	)
 }
 
 #[builtin]
 #[allow(clippy::fn_params_excessive_bools)]
-pub fn builtin_manifest_yaml_stream(
-	value: Val,
+pub fn builtin_manifest_yaml_stream<'s>(
+	s: &mut Scope<'s>,
+	value: LocalVal<'s>,
 	#[default(false)] indent_array_in_object: bool,
 	#[default(true)] c_document_end: bool,
 	#[default(true)] quote_keys: bool,
@@ -109,42 +125,51 @@ pub fn builtin_manifest_yaml_stream(
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
-	value.manifest(YamlStreamFormat::std_yaml_stream(
-		YamlFormat::std_to_yaml(
-			indent_array_in_object,
-			quote_keys,
-			#[cfg(feature = "exp-preserve-order")]
-			preserve_order,
+	value.manifest(
+		s,
+		YamlStreamFormat::std_yaml_stream(
+			YamlFormat::std_to_yaml(
+				indent_array_in_object,
+				quote_keys,
+				#[cfg(feature = "exp-preserve-order")]
+				preserve_order,
+			),
+			c_document_end,
 		),
-		c_document_end,
-	))
+	)
 }
 
 #[builtin]
-pub fn builtin_manifest_toml_ex(
-	value: ObjValue,
+pub fn builtin_manifest_toml_ex<'s>(
+	s: &mut Scope<'s>,
+	value: LocalObj<'s>,
 	indent: String,
 
 	#[default(false)]
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
-	Val::Obj(value).manifest(TomlFormat::std_to_toml(
-		indent,
-		#[cfg(feature = "exp-preserve-order")]
-		preserve_order,
-	))
+	LocalVal::Obj(value).manifest(
+		s,
+		TomlFormat::std_to_toml(
+			indent,
+			#[cfg(feature = "exp-preserve-order")]
+			preserve_order,
+		),
+	)
 }
 
 #[builtin]
-pub fn builtin_manifest_toml(
-	value: ObjValue,
+pub fn builtin_manifest_toml<'s>(
+	s: &mut Scope<'s>,
+	value: LocalObj<'s>,
 
 	#[default(false)]
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
 	builtin_manifest_toml_ex(
+		s,
 		value,
 		"  ".to_owned(),
 		#[cfg(feature = "exp-preserve-order")]
@@ -153,35 +178,43 @@ pub fn builtin_manifest_toml(
 }
 
 #[builtin]
-pub fn builtin_to_string(a: Val) -> Result<IStr> {
-	a.to_string()
+pub fn builtin_to_string<'s>(s: &mut Scope<'s>, a: LocalVal<'s>) -> Result<IStr> {
+	a.to_string(s)
 }
 
 #[builtin]
-pub fn builtin_manifest_python(
-	v: Val,
+pub fn builtin_manifest_python<'s>(
+	s: &mut Scope<'s>,
+	v: LocalVal<'s>,
 
 	#[default(false)]
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
-	v.manifest(PythonFormat::std(
-		#[cfg(feature = "exp-preserve-order")]
-		preserve_order,
-	))
+	v.manifest(
+		s,
+		PythonFormat::std(
+			#[cfg(feature = "exp-preserve-order")]
+			preserve_order,
+		),
+	)
 }
 #[builtin]
-pub fn builtin_manifest_python_vars(
-	conf: Val,
+pub fn builtin_manifest_python_vars<'s>(
+	s: &mut Scope<'s>,
+	conf: LocalVal<'s>,
 
 	#[default(false)]
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
-	conf.manifest(PythonVarsFormat::std(
-		#[cfg(feature = "exp-preserve-order")]
-		preserve_order,
-	))
+	conf.manifest(
+		s,
+		PythonVarsFormat::std(
+			#[cfg(feature = "exp-preserve-order")]
+			preserve_order,
+		),
+	)
 }
 
 #[builtin]
@@ -190,20 +223,24 @@ pub fn builtin_escape_string_xml(str_: String) -> String {
 }
 
 #[builtin]
-pub fn builtin_manifest_xml_jsonml(value: Val) -> Result<String> {
-	value.manifest(XmlJsonmlFormat::std_to_xml())
+pub fn builtin_manifest_xml_jsonml<'s>(s: &mut Scope<'s>, value: LocalVal<'s>) -> Result<String> {
+	value.manifest(s, XmlJsonmlFormat::std_to_xml())
 }
 
 #[builtin]
-pub fn builtin_manifest_ini(
-	ini: Val,
+pub fn builtin_manifest_ini<'s>(
+	s: &mut Scope<'s>,
+	ini: LocalVal<'s>,
 
 	#[default(false)]
 	#[cfg(feature = "exp-preserve-order")]
 	preserve_order: bool,
 ) -> Result<String> {
-	ini.manifest(IniFormat::std(
-		#[cfg(feature = "exp-preserve-order")]
-		preserve_order,
-	))
+	ini.manifest(
+		s,
+		IniFormat::std(
+			#[cfg(feature = "exp-preserve-order")]
+			preserve_order,
+		),
+	)
 }

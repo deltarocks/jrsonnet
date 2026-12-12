@@ -1,56 +1,62 @@
 use std::marker::PhantomData;
 
-use jrsonnet_gcmodule::Trace;
+use jrsonnet_gc::Scope;
 use jrsonnet_types::{ComplexValType, ValType};
 
 use super::PreparedFuncVal;
 use crate::{
-	CallLocation, Result, Val,
-	function::FuncVal,
+	CallLocation, LocalVal, Result,
+	function::LocalFunc,
 	typed::{FromUntyped, IntoUntyped, Typed},
 };
 
-#[derive(Debug, Trace, Clone)]
-pub struct NativeFn<D: 'static>(pub(crate) PreparedFuncVal, PhantomData<D>);
+#[derive(Debug, Clone)]
+pub struct NativeFn<'s, D>(pub(crate) PreparedFuncVal<'s>, PhantomData<D>);
 
-impl<D: 'static> NativeFn<D> {
-	pub fn func(&self) -> &FuncVal {
+impl<'s, D> NativeFn<'s, D> {
+	pub const fn func(&self) -> LocalFunc<'s> {
 		self.0.func()
+	}
+	pub const fn prepared(&self) -> &PreparedFuncVal<'s> {
+		&self.0
 	}
 }
 macro_rules! impl_native_desc {
 	($i:expr; $($gen:ident)*) => {
-		impl<$($gen,)* O> NativeFn<($($gen,)* O,)>
+		impl<'s, $($gen,)* O> NativeFn<'s, ($($gen,)* O,)>
 		where
-			$($gen: Typed + IntoUntyped,)*
-			O: Typed + FromUntyped,
+			$($gen: Typed + IntoUntyped<'s>,)*
+			O: Typed + FromUntyped<'s>,
 		{
 			#[allow(non_snake_case, clippy::too_many_arguments)]
 			pub fn call(
 				&self,
+				s: &mut Scope<'s>,
 				$($gen: $gen,)*
 			) -> Result<O> {
+				let args = [$(IntoUntyped::into_lazy_untyped($gen, s),)*];
 				let val = self.0.call(
+					s,
 					CallLocation::native(),
-					&[$(IntoUntyped::into_lazy_untyped($gen),)*],
+					&args,
 					&[],
 				)?;
-				O::from_untyped(val)
+				O::from_untyped(s, val)
 			}
 		}
-		impl<$($gen,)* O> Typed for NativeFn<($($gen,)* O,)> {
+		impl<'s, $($gen,)* O> Typed for NativeFn<'s, ($($gen,)* O,)> {
 			const TYPE: &'static ComplexValType = &ComplexValType::Simple(ValType::Func);
 		}
 
-		impl<$($gen,)* O> FromUntyped for NativeFn<($($gen,)* O,)> {
-			fn from_untyped(untyped: Val) -> Result<Self> {
-				let func = FuncVal::from_untyped(untyped)?;
+		impl<'s, $($gen,)* O> FromUntyped<'s> for NativeFn<'s, ($($gen,)* O,)> {
+			fn from_untyped(s: &mut Scope<'s>, untyped: LocalVal<'s>) -> Result<Self> {
+				let func = LocalFunc::from_untyped(s, untyped)?;
 				Self::try_from(func)
 			}
 		}
-		impl<$($gen,)* O> TryFrom<FuncVal> for NativeFn<($($gen,)* O,)> {
+		impl<'s, $($gen,)* O> TryFrom<LocalFunc<'s>> for NativeFn<'s, ($($gen,)* O,)> {
 			type Error = crate::Error;
-			fn try_from(v: FuncVal) -> Result<Self> {
+			fn try_from(v: LocalFunc<'s>) -> Result<Self> {
 				Ok(Self(
 					PreparedFuncVal::new(v, $i, &[])?,
 					PhantomData,
@@ -76,7 +82,7 @@ mod native_macro {
 	#[macro_export]
 	macro_rules! NativeFn {
 		(($($t:ty),* $(,)?) -> $res:ty) => {
-			NativeFn<($($t,)* $res)>
+			NativeFn<'s, ($($t,)* $res)>
 		}
 	}
 }

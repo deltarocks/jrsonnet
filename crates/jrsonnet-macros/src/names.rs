@@ -22,8 +22,8 @@ impl Names {
 		let name = self.names.iter();
 		quote! {
 			thread_local! {
-				static NAMES: [::jrsonnet_evaluator::IStr; #len] = [
-					#(::jrsonnet_evaluator::IStr::from(#name),)*
+				static NAMES: [::jrsonnet_gc::IStr; #len] = [
+					#(::jrsonnet_gc::IStr::from(#name),)*
 				];
 			}
 		}

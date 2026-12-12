@@ -1,0 +1,11 @@
+error[E0499]: cannot borrow `*s` as mutable more than once at a time
+  --> tests/ui/escapable_parent_alloc_while_child.rs:8:18
+   |
+ 6 |             scope!(let c, s, escapable);
+   |             --------------------------- first mutable borrow occurs here
+ 7 |             let v = c.alloc(1u32);
+ 8 |             let _parent = s.alloc(3u32);
+   |                           ^ second mutable borrow occurs here
+ 9 |             c.escape::<Member<u32>>(v)
+10 |         };
+   |         - first borrow might be used here, when `__jrsonnet_gc_storage` is dropped and runs the `Drop` code for type `EscapableStorage`

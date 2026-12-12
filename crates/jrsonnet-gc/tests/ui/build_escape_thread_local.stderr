@@ -1,0 +1,50 @@
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/ui/build_escape_thread_local.rs:15:4
+   |
+14 |         s.build(|b| {
+   |                  -
+   |                  |
+   |                  `b` is only valid in the closure body
+   |                  has type `&jrsonnet_gc::Builder<'1, '_>`
+15 |             SLOT.with(|slot| *slot.borrow_mut() = Some(b.value(Num(2))));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |             |
+   |             `b` escapes the closure body here
+   |             argument requires that `'1` must outlive `'static`
+   |
+note: `'static` lifetime requirement from `LocalKey::<T>::with` introduced here
+  --> $RUST/std/src/thread/local.rs
+   |
+   |   impl<T: 'static> LocalKey<T> {
+   |           ^^^^^^^ lifetime requirement introduced here
+...
+   | /     pub fn with<F, R>(&'static self, f: F) -> R
+   | |     where
+   | |         F: FnOnce(&T) -> R,
+   | |___________________________^ lifetime requirement introduced here
+
+error[E0521]: borrowed data escapes outside of closure
+  --> tests/ui/build_escape_thread_local.rs:15:4
+   |
+13 |     with_scope(|s| {
+   |                 -
+   |                 |
+   |                 `s` is only valid in the closure body
+   |                 has type `&mut jrsonnet_gc::Scope<'1>`
+14 |         s.build(|b| {
+15 |             SLOT.with(|slot| *slot.borrow_mut() = Some(b.value(Num(2))));
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |             |
+   |             `s` escapes the closure body here
+   |             argument requires that `'1` must outlive `'static`
+   |
+note: `'static` lifetime requirement from `LocalKey::<T>::with` introduced here
+  --> $RUST/std/src/thread/local.rs
+   |
+   |   impl<T: 'static> LocalKey<T> {
+   |           ^^^^^^^ lifetime requirement introduced here
+...
+   | /     pub fn with<F, R>(&'static self, f: F) -> R
+   | |     where
+   | |         F: FnOnce(&T) -> R,
+   | |___________________________^ lifetime requirement introduced here

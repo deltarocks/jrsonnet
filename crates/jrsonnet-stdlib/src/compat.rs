@@ -1,11 +1,12 @@
 use std::cmp::Ordering;
 
-use jrsonnet_evaluator::{Result, Val, function::builtin, val::ArrValue};
+use jrsonnet_evaluator::{LocalVal, Result, function::builtin, val::LocalArr};
+use jrsonnet_gc::Scope;
 
 #[builtin]
 #[allow(non_snake_case)]
-pub fn builtin___compare(v1: Val, v2: Val) -> Result<i32> {
-	Ok(match Val::try_cmp(&v1, &v2)? {
+pub fn builtin___compare<'s>(s: &mut Scope<'s>, v1: LocalVal<'s>, v2: LocalVal<'s>) -> Result<i32> {
+	Ok(match LocalVal::try_cmp(s, &v1, &v2)? {
 		Ordering::Less => -1,
 		Ordering::Equal => 0,
 		Ordering::Greater => 1,
@@ -14,16 +15,24 @@ pub fn builtin___compare(v1: Val, v2: Val) -> Result<i32> {
 
 #[builtin]
 #[allow(non_snake_case)]
-pub fn builtin___compare_array(arr1: ArrValue, arr2: ArrValue) -> Result<i32> {
-	builtin___compare(Val::Arr(arr1), Val::Arr(arr2))
+pub fn builtin___compare_array<'s>(
+	s: &mut Scope<'s>,
+	arr1: LocalArr<'s>,
+	arr2: LocalArr<'s>,
+) -> Result<i32> {
+	builtin___compare(s, LocalVal::Arr(arr1), LocalVal::Arr(arr2))
 }
 
 macro_rules! arr_comp {
 	($name:ident, $operator:expr) => {
 		#[builtin]
 		#[allow(non_snake_case)]
-		pub fn $name(arr1: ArrValue, arr2: ArrValue) -> Result<bool> {
-			let ordering = Val::try_cmp(&Val::Arr(arr1), &Val::Arr(arr2))?;
+		pub fn $name<'s>(
+			s: &mut Scope<'s>,
+			arr1: LocalArr<'s>,
+			arr2: LocalArr<'s>,
+		) -> Result<bool> {
+			let ordering = LocalVal::try_cmp(s, &LocalVal::Arr(arr1), &LocalVal::Arr(arr2))?;
 			Ok($operator.contains(&ordering))
 		}
 	};

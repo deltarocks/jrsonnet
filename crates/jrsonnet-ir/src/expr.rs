@@ -5,26 +5,21 @@ use std::{
 	ops::{Deref, RangeInclusive},
 };
 
-use jrsonnet_gcmodule::Acyclic;
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::Leaf;
 
-use crate::{
-	NumValue,
-	function::{FunctionSignature, ParamDefault, ParamName, ParamParse},
-	source::Source,
-};
+use crate::{NumValue, function::ParamName, source::Source};
 
 /// Field name in object/obj-comp definition.
-#[derive(Debug, PartialEq, Acyclic)]
-pub enum FieldName {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FieldName<'a> {
 	/// `{fixed: 2}`
-	Fixed(IStr),
+	Fixed(&'a str),
 	/// `{["dyn"+"amic"]: 3}` - may only reference locals defined outside of the object.
-	Dyn(Expr),
+	Dyn(&'a Expr<'a>),
 }
 
 /// Field visibility in object/obj-comp/exp-object-iteration definition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 #[repr(u8)]
 pub enum Visibility {
 	/// `:` - normal visibility, visible by default, but inherits field visibility from `super`.
@@ -38,16 +33,16 @@ pub enum Visibility {
 
 /// Trivial values are passed from the AST to the evaluator as-is and have trivial conversions from and to
 /// jsonnet runtime values.
-#[derive(Debug, Clone, PartialEq, Acyclic)]
-pub enum TrivialVal {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrivialVal<'a> {
 	/// Jsonnet `null`.
 	Null,
 	/// Jsonnet `true` or `false`.
 	Bool(bool),
 	/// Jsonnet number, finite, non-nan, see [`NumValue`].
 	Num(NumValue),
-	/// Jsonnet interned flat string, see [`IStr`].
-	Str(IStr),
+	/// Jsonnet string.
+	Str(&'a str),
 }
 
 impl Visibility {
@@ -64,12 +59,12 @@ impl Visibility {
 /// ```jsonnet
 /// assert a == 1: "message"
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct AssertStmt {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssertStmt<'a> {
 	/// Assertion condition, `a == 1`.
-	pub assertion: Spanned<Expr>,
+	pub assertion: Spanned<Expr<'a>>,
 	/// Message to be shown on assertion failure, `"message"`.
-	pub message: Option<Expr>,
+	pub message: Option<Expr<'a>>,
 }
 
 /// Object/obj-comp full field definition.
@@ -77,22 +72,22 @@ pub struct AssertStmt {
 /// ```jsonnet
 /// [name]+:: value,
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct FieldMember {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FieldMember<'a> {
 	/// Field name, possibly dynamic, see [`FieldName`].
-	pub name: Spanned<FieldName>,
+	pub name: Spanned<FieldName<'a>>,
 	/// Is this a `+:` field? (extends super field with the same name using `+`).
 	pub plus: bool,
 	/// Method definition syntax: `a(b): c` is equivalent to `a: function(b) c`.
-	pub params: Option<ExprParams>,
+	pub params: Option<ExprParams<'a>>,
 	/// Field visibility, see [`Visibility`].
 	pub visibility: Visibility,
 	/// Field value.
-	pub value: Expr,
+	pub value: Expr<'a>,
 }
 
 /// Unary operator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum UnaryOpType {
 	/// `+v`
 	Plus,
@@ -125,7 +120,7 @@ impl Display for UnaryOpType {
 /// ```jsonnet
 /// a + b
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum BinaryOpType {
 	/// `*`
 	Mul,
@@ -216,24 +211,22 @@ impl Display for BinaryOpType {
 /// ```jsonnet
 /// name = default
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct ExprParam {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExprParam<'a> {
 	/// Destruct for the field value, if not [`Destruct::Full`] - can only be used with positional argument.
-	pub destruct: Destruct,
+	pub destruct: Destruct<'a>,
 	/// Default value.
-	pub default: Option<Expr>,
+	pub default: Option<Expr<'a>>,
 }
 
 /// Defined function parameters.
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct ExprParams {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExprParams<'a> {
 	/// Defined function parameters.
-	pub exprs: Vec<ExprParam>,
-	/// Cached function signature. TODO: Should be calculated by static analyzer.
-	pub signature: FunctionSignature,
+	pub exprs: &'a [ExprParam<'a>],
 	pub(crate) binds_len: usize,
 }
-impl ExprParams {
+impl<'a> ExprParams<'a> {
 	/// Number of all parameters, including those with set defaults.
 	pub fn len(&self) -> usize {
 		self.exprs.len()
@@ -248,19 +241,8 @@ impl ExprParams {
 		self.binds_len
 	}
 	/// Create an [`ExprParams`].
-	pub fn new(exprs: Vec<ExprParam>) -> Self {
+	pub fn new(exprs: &'a [ExprParam<'a>]) -> Self {
 		Self {
-			signature: FunctionSignature::new(
-				exprs
-					.iter()
-					.map(|p| {
-						ParamParse::new(
-							p.destruct.name(),
-							ParamDefault::exists(p.default.is_some()),
-						)
-					})
-					.collect(),
-			),
 			binds_len: exprs.iter().map(|v| v.destruct.binds_len()).sum(),
 			exprs,
 		}
@@ -274,18 +256,18 @@ impl ExprParams {
 /// ```
 ///
 /// TODO: should `tailstrict` be moved here?
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct ArgsDesc {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArgsDesc<'a> {
 	/// Positional argument values.
-	pub unnamed: Vec<Expr>,
+	pub unnamed: &'a [Expr<'a>],
 	/// Named argument names.
-	pub names: Vec<IStr>,
+	pub names: &'a [&'a str],
 	/// Named argument values.
-	pub values: Vec<Expr>,
+	pub values: &'a [Expr<'a>],
 }
-impl ArgsDesc {
+impl<'a> ArgsDesc<'a> {
 	/// Construct an [`ArgsDesc`].
-	pub fn new(unnamed: Vec<Expr>, names: Vec<IStr>, values: Vec<Expr>) -> Self {
+	pub fn new(unnamed: &'a [Expr<'a>], names: &'a [&'a str], values: &'a [Expr<'a>]) -> Self {
 		Self {
 			unnamed,
 			names,
@@ -296,10 +278,10 @@ impl ArgsDesc {
 
 /// In [`Destruct`], unmatched array elements/object fields should either not exist,
 /// or be explicitly dropped [`DestructRest::Drop`] or collected into another local [`DestructRest::Keep`].
-#[derive(Debug, PartialEq, Eq, Acyclic)]
-pub enum DestructRest {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestructRest<'a> {
 	/// `...rest`
-	Keep(IStr),
+	Keep(&'a str),
 	/// `...`
 	Drop,
 }
@@ -307,10 +289,10 @@ pub enum DestructRest {
 /// Local definition/destructuring (with `exp-destruct`).
 ///
 /// `name` in `local name = value`.
-#[derive(Debug, PartialEq, Acyclic)]
-pub enum Destruct {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Destruct<'a> {
 	/// `name` - normal local definition, value is assigned to the specified name.
-	Full(Spanned<IStr>),
+	Full(Spanned<&'a str>),
 	/// `?` - value is ignored, mostly useful for nested destructuring of arrays/objects.
 	#[cfg(feature = "exp-destruct")]
 	Skip,
@@ -320,11 +302,11 @@ pub enum Destruct {
 	#[cfg(feature = "exp-destruct")]
 	Array {
 		/// How to collect first elements.
-		start: Vec<Destruct>,
+		start: &'a [Destruct<'a>],
 		/// How the elements in between the `start` and `end` should be handled.
-		rest: Option<DestructRest>,
+		rest: Option<DestructRest<'a>>,
 		/// How to collect last elements. Might only be non-empty in presence of `rest`.
-		end: Vec<Destruct>,
+		end: &'a [Destruct<'a>],
 	},
 	/// `{a, b = default, c: rename, ...rest}` - destructure the value as object.
 	#[cfg(feature = "exp-destruct")]
@@ -334,16 +316,16 @@ pub enum Destruct {
 		/// Source field name, target destructure (defaults to `Destruct::Full` with the source name),
 		/// default value (defaults to throw on the match time due to match failure).
 		#[allow(clippy::type_complexity)]
-		fields: Vec<(IStr, Option<Destruct>, Option<Spanned<Expr>>)>,
+		fields: &'a [(&'a str, Option<Destruct<'a>>, Option<Spanned<Expr<'a>>>)],
 		/// How the remaining fields should be handled, the result is similar to how `std.objectRemoveField` behaves.
-		rest: Option<DestructRest>,
+		rest: Option<DestructRest<'a>>,
 	},
 }
-impl Destruct {
+impl Destruct<'_> {
 	/// Name of destructure, used for function named parameter names.
 	pub fn name(&self) -> ParamName {
 		match self {
-			Self::Full(name) => ParamName::Named(name.value.clone()),
+			Self::Full(name) => ParamName::Named(name.value.into()),
 			#[cfg(feature = "exp-destruct")]
 			_ => ParamName::Unnamed,
 		}
@@ -351,7 +333,7 @@ impl Destruct {
 	/// How many local names this [`Destruct`] will create, always `1` when `exp-destruct` feature is not enabled.
 	pub fn binds_len(&self) -> usize {
 		#[cfg(feature = "exp-destruct")]
-		fn cap_rest(rest: &Option<DestructRest>) -> usize {
+		fn cap_rest(rest: &Option<DestructRest<'_>>) -> usize {
 			match rest {
 				Some(DestructRest::Keep(_)) => 1,
 				Some(DestructRest::Drop) => 0,
@@ -371,7 +353,7 @@ impl Destruct {
 			#[cfg(feature = "exp-destruct")]
 			Self::Object { fields, rest } => {
 				let mut out = 0;
-				for (_, into, _) in fields {
+				for (_, into, _) in *fields {
 					match into {
 						Some(v) => out += v.binds_len(),
 						// Field is destructured to default name
@@ -389,26 +371,26 @@ impl Destruct {
 /// ```jsonnet
 /// local a = b;
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub enum BindSpec {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BindSpec<'a> {
 	/// Normal local definition/destructure: `local a = b;`.
 	Field {
 		/// Local name/destructure.
-		into: Destruct,
+		into: Destruct<'a>,
 		/// Value.
-		value: Expr,
+		value: Expr<'a>,
 	},
 	/// Method-like local: `local a(b) = c;`, equivalent to `local a = function(b) c;`.
 	Function {
 		/// Local name, can't be destructure since functions can't be destructured.
-		name: Spanned<IStr>,
+		name: Spanned<&'a str>,
 		/// Function parameters.
-		params: ExprParams,
+		params: ExprParams<'a>,
 		/// Function body.
-		value: Expr,
+		value: Expr<'a>,
 	},
 }
-impl BindSpec {
+impl BindSpec<'_> {
 	/// How many locals will this local definition define.
 	pub fn binds_len(&self) -> usize {
 		match self {
@@ -423,12 +405,12 @@ impl BindSpec {
 /// ```jsonnet
 /// if a == b
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct IfSpecData {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IfSpecData<'a> {
 	/// Span for the `if` token.
 	pub span: Span,
 	/// Condition expression.
-	pub cond: Expr,
+	pub cond: Expr<'a>,
 }
 
 /// `for` compspec definition.
@@ -436,12 +418,12 @@ pub struct IfSpecData {
 /// ```jsonnet
 /// for a in b
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct ForSpecData {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForSpecData<'a> {
 	/// New local definition, will be set per `over` iteration.
-	pub destruct: Destruct,
+	pub destruct: Destruct<'a>,
 	/// Expression which should evaluate to array to be iterated over.
-	pub over: Expr,
+	pub over: Expr<'a>,
 }
 
 /// `for` compspec object iteration definition.
@@ -451,33 +433,33 @@ pub struct ForSpecData {
 /// ```
 ///
 /// TODO: `exp-preserve-order` integration.
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct ForObjSpecData {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ForObjSpecData<'a> {
 	/// Object field name, will be set per `over` field iteration.
-	pub key: IStr,
+	pub key: &'a str,
 	/// Filter for the iterated object fields,
 	/// - `:` will iterate over visible fields.
 	/// - `::` will iterate over only invisible fields.
 	/// - `:::` will iterate over all defined fields.
 	pub visibility: Visibility,
 	/// Object value destructure, will be set per `over` field iteration.
-	pub value: Destruct,
+	pub value: Destruct<'a>,
 	/// Expression which should evaluate to object to be iterated over.
-	pub over: Expr,
+	pub over: Expr<'a>,
 }
 
 /// One element of array/obj-comp iteration definition.
 ///
 /// `for a in b if c` in [1 for a in b if c].
-#[derive(Debug, PartialEq, Acyclic)]
-pub enum CompSpec {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompSpec<'a> {
 	/// `if` filter, see [`IfSpecData`].
-	IfSpec(IfSpecData),
+	IfSpec(IfSpecData<'a>),
 	/// `for` array iterator, see [`ForSpecData`].
-	ForSpec(ForSpecData),
+	ForSpec(ForSpecData<'a>),
 	/// `for` object iterator, see [`ForObjSpecData`].
 	#[cfg(feature = "exp-object-iteration")]
-	ForObjSpec(ForObjSpecData),
+	ForObjSpec(ForObjSpecData<'a>),
 }
 
 /// Object constructed from dynamically constructed field list using iteration.
@@ -488,14 +470,14 @@ pub enum CompSpec {
 ///   for id in [1, 2, 3]
 /// }
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct ObjComp {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjComp<'a> {
 	/// Locals to be defined to be used by object field values, may reference object identity.
-	pub locals: Vec<BindSpec>,
+	pub locals: &'a [BindSpec<'a>],
 	/// Field definition template, will be evaluated for every compspec iteration, normally uses [`FieldName::Dyn`].
-	pub field: Box<FieldMember>,
+	pub field: &'a FieldMember<'a>,
 	/// Compspec.
-	pub compspecs: Vec<CompSpec>,
+	pub compspecs: &'a [CompSpec<'a>],
 }
 
 /// Object constructed from explicitly defined elements.
@@ -506,27 +488,27 @@ pub struct ObjComp {
 ///   b: 2,
 /// }
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct ObjMembers {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjMembers<'a> {
 	/// Locals to be defined to be used by object field values, may reference object identity.
-	pub locals: Vec<BindSpec>,
+	pub locals: &'a [BindSpec<'a>],
 	/// Associated object assertions, checked on first time object field value is computed.
-	pub asserts: Vec<AssertStmt>,
+	pub asserts: &'a [AssertStmt<'a>],
 	/// Static list of field definitions.
-	pub fields: Vec<FieldMember>,
+	pub fields: &'a [FieldMember<'a>],
 }
 
 /// Object constructed by any means.
-#[derive(Debug, PartialEq, Acyclic)]
-pub enum ObjBody {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ObjBody<'a> {
 	/// Static field list, see [`ObjMembers`].
-	MemberList(ObjMembers),
+	MemberList(ObjMembers<'a>),
 	/// Field list is created by iteration, see [`ObjComp`].
-	ObjComp(ObjComp),
+	ObjComp(ObjComp<'a>),
 }
 
 /// Object identity reference: `self`, `super`, or `$`.#[derive(Debug, PartialEq, Eq, Clone, Copy, Acyclic)]
-#[derive(Debug, PartialEq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum IdentityKind {
 	/// `self` - renamed to `this` for easier usage in the code.
 	This,
@@ -539,20 +521,20 @@ pub enum IdentityKind {
 /// Slice expression range/step.
 ///
 /// `[start:end:step]` in `array[start:end:step]`.
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct SliceDesc {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SliceDesc<'a> {
 	/// Slice start (inclusive) - elements before are not included. Counts from the end when negative.
 	///
 	/// `0` when `None`.
-	pub start: Option<Spanned<Expr>>,
+	pub start: Option<Spanned<Expr<'a>>>,
 	/// Slice end (exclusive) - elements after/at are not included. Counts from the end when negative.
 	///
 	/// `std.length(array)` when `None`.
-	pub end: Option<Spanned<Expr>>,
+	pub end: Option<Spanned<Expr<'a>>>,
 	/// Slice step - every `step`'th element is included in the resulting array. `step >= 1`.
 	///
 	/// `1` when `None`.
-	pub step: Option<Spanned<Expr>>,
+	pub step: Option<Spanned<Expr<'a>>>,
 }
 
 /// Assert expression.
@@ -562,12 +544,12 @@ pub struct SliceDesc {
 /// ```
 ///
 /// Asserts `value`, continues with the evaluation of `rest`.
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct AssertExpr {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssertExpr<'a> {
 	/// Value to assert, see [`AssertStmt`].
-	pub assert: AssertStmt,
+	pub assert: AssertStmt<'a>,
 	/// What value to return when the assertion is succeeded.
-	pub rest: Expr,
+	pub rest: Expr<'a>,
 }
 
 /// Binary expression.
@@ -575,20 +557,20 @@ pub struct AssertExpr {
 /// ```jsonnet
 /// a + b
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct BinaryOp {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BinaryOp<'a> {
 	/// Value to the left of binary operator.
-	pub lhs: Expr,
+	pub lhs: Expr<'a>,
 	/// Operator to apply.
 	pub op: BinaryOpType,
 	/// Value to the right of binary operator.
-	pub rhs: Expr,
+	pub rhs: Expr<'a>,
 }
 
 /// Import expression kind.
 ///
 /// `str` in `importstr "path"`.
-#[derive(Debug, PartialEq, Acyclic, Clone, Copy)]
+#[derive(Debug, PartialEq, Leaf, Clone, Copy)]
 pub enum ImportKind {
 	/// `import`
 	Normal,
@@ -603,14 +585,14 @@ pub enum ImportKind {
 /// ```jsonnet
 /// if a then b else c
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct IfElse {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IfElse<'a> {
 	/// Condition to evaluate, see [`IfSpecData`].
-	pub cond: IfSpecData,
+	pub cond: IfSpecData<'a>,
 	/// Value to return if the condition is `true`.
-	pub cond_then: Expr,
+	pub cond_then: Expr<'a>,
 	/// Value to return if the condition is `false`, `null` when `None`.
-	pub cond_else: Option<Expr>,
+	pub cond_else: Option<Expr<'a>>,
 }
 
 /// Slice expression.
@@ -618,32 +600,32 @@ pub struct IfElse {
 /// ```jsonnet
 /// value[start:end:slice]
 /// ```
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct Slice {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slice<'a> {
 	/// Value to slice, should evaluate to iterable.
-	pub value: Expr,
+	pub value: Expr<'a>,
 	/// Slice definition, see [`SliceDesc`].
-	pub slice: SliceDesc,
+	pub slice: SliceDesc<'a>,
 }
 
 /// Syntax base
-#[derive(Debug, PartialEq, Acyclic)]
-pub enum Expr {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Expr<'a> {
 	/// Object-identity reference: `self`, `super`, `$`.
 	Identity(Span, IdentityKind),
 
 	/// Trivial value literal, see [`TrivialVal`].
-	Trivial(TrivialVal),
+	Trivial(TrivialVal<'a>),
 
 	/// Local reference.
-	Var(Spanned<IStr>),
+	Var(Spanned<&'a str>),
 
 	/// Array of expressions.
 	///
 	/// ```jsonnet
 	/// [1, 2, "Hello"]
 	/// ```
-	Arr(Vec<Expr>),
+	Arr(&'a [Expr<'a>]),
 	/// Array comprehension.
 	///
 	/// ```jsonnet
@@ -656,14 +638,14 @@ pub enum Expr {
 	///    ]
 	///  ],
 	/// ```
-	ArrComp(Box<Expr>, Vec<CompSpec>),
+	ArrComp(&'a Expr<'a>, &'a [CompSpec<'a>]),
 
 	/// Object creation, see [`ObjBody`].
 	///
 	/// ```jsonnet
 	/// {a: 2}
 	/// ```
-	Obj(ObjBody),
+	Obj(&'a ObjBody<'a>),
 	/// Object extension.
 	///
 	/// ```jsonnet
@@ -671,26 +653,26 @@ pub enum Expr {
 	/// ```
 	///
 	/// Equivalent to `var {b: 2}`.
-	ObjExtend(Box<Expr>, ObjBody),
+	ObjExtend(&'a Expr<'a>, &'a ObjBody<'a>),
 
 	/// Unary operator expression, see [`UnaryOpType`].
 	///
 	/// ```jsonnet
 	/// -2
 	/// ```
-	UnaryOp(UnaryOpType, Box<Expr>),
+	UnaryOp(UnaryOpType, &'a Expr<'a>),
 	/// Binary operator expression, see [`BinaryOp`].
 	///
 	/// ```jsonnet
 	/// 2 - 2
 	/// ```
-	BinaryOp(Box<BinaryOp>),
+	BinaryOp(&'a BinaryOp<'a>),
 	/// Assertion expression, see [`AssertExpr`].
 	///
 	/// ```jsonnet
 	/// assert 2 == 2 : "Math is broken"
 	/// ```
-	AssertExpr(Box<AssertExpr>),
+	AssertExpr(&'a AssertExpr<'a>),
 	/// Local expression.
 	///
 	/// Defines locals using [`BindSpec`], then evaluates expression in the resulting context scope.
@@ -698,66 +680,76 @@ pub enum Expr {
 	/// ```jsonnet
 	/// local a = 2; { b: a }
 	/// ```
-	LocalExpr(Vec<BindSpec>, Box<Expr>),
+	LocalExpr(&'a [BindSpec<'a>], &'a Expr<'a>),
 
 	/// Import expression
 	///
 	/// ```jsonnet
 	/// import "hello"
 	/// ```
-	Import(Spanned<ImportKind>, Box<Expr>),
+	Import(Spanned<ImportKind>, &'a Expr<'a>),
 	/// Error expression, immideately throws the error on evaluation.
 	///
 	/// ```jsonnet
 	/// error "I'm broken"
 	/// ```
-	ErrorStmt(Span, Box<Expr>),
+	ErrorStmt(Span, &'a Expr<'a>),
 	/// Function call.
 	///
 	/// See [`ArgsDesc`].
-	Apply(Box<Expr>, Spanned<ArgsDesc>, bool),
+	Apply(&'a Expr<'a>, &'a Spanned<ArgsDesc<'a>>, bool),
 	/// Indexing chain.
 	///
 	/// `a[b]`, `a.b`, `a?.b`
 	Index {
 		/// Value to index into.
-		indexable: Box<Expr>,
+		indexable: &'a Expr<'a>,
 		/// Indexing operators to apply in sequence, see [`IndexPart`].
-		parts: Vec<IndexPart>,
+		parts: &'a [IndexPart<'a>],
 	},
 	/// Function definition.
 	///
 	/// ```jsonnet
 	/// function(x) x
 	/// ```
-	Function(Span, ExprParams, Box<Expr>),
+	Function(Span, &'a ExprParams<'a>, &'a Expr<'a>),
 	/// IfElse expression, see [`IfElse`]
-	IfElse(Box<IfElse>),
+	IfElse(&'a IfElse<'a>),
 	/// Slice expression, see [`Slice`]
-	Slice(Box<Slice>),
+	Slice(&'a Slice<'a>),
 }
 
 /// Single index chain expression.
 ///
 /// `.value` in `indexed.value`.
-#[derive(Debug, PartialEq, Acyclic)]
-pub struct IndexPart {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndexPart<'a> {
 	/// Span encompassing the current index element definition.
 	pub span: Span,
 	/// Field/element to get from the indexable value.
-	pub value: Expr,
+	pub value: Expr<'a>,
 	/// Null-coaelsing - interrupt the chain earlier returning `null` when the field is missing in the indexed value.
 	#[cfg(feature = "exp-null-coaelse")]
 	pub null_coaelse: bool,
 }
 
+/// Byte range in the parsed source code.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span(pub u32, pub u32);
+
+impl Debug for Span {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "{:?}-{:?}", self.0, self.1)
+	}
+}
+
 /// A slice of source code, plus path and code itself. Contains begin byte offset, end byte offset.
-#[derive(Clone, PartialEq, Eq, Acyclic)]
+#[derive(Clone, PartialEq, Eq, Leaf)]
 #[repr(C)]
-pub struct Span(pub Source, pub u32, pub u32);
-impl Span {
+pub struct SourceSpan(pub Source, pub u32, pub u32);
+impl SourceSpan {
 	/// Is this span a substring of the other span?
-	pub fn belongs_to(&self, other: &Span) -> bool {
+	pub fn belongs_to(&self, other: &SourceSpan) -> bool {
 		other.0 == self.0 && other.1 <= self.1 && other.2 >= self.2
 	}
 	/// Span standard inclusive range value.
@@ -773,54 +765,51 @@ impl Span {
 }
 
 #[cfg(target_pointer_width = "64")]
-static_assertions::assert_eq_size!(Span, (usize, usize));
+static_assertions::assert_eq_size!(SourceSpan, (usize, usize));
 
-impl Debug for Span {
+impl Debug for SourceSpan {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "{:?}:{:?}-{:?}", self.0, self.1, self.2)
 	}
 }
 
 /// Spanned expression.
-#[derive(Clone, PartialEq, Acyclic)]
-pub struct Spanned<T: Acyclic> {
+#[derive(Clone, Copy, PartialEq)]
+pub struct Spanned<T> {
 	/// Spanned expression.
 	pub value: T,
 	/// Span.
 	pub span: Span,
 }
-impl<T: Acyclic> Deref for Spanned<T> {
+impl<T> Deref for Spanned<T> {
 	type Target = T;
 	fn deref(&self) -> &Self::Target {
 		&self.value
 	}
 }
-impl<T: Acyclic> Spanned<T> {
+impl<T> Spanned<T> {
 	/// Construct the spanned expression.
 	#[inline]
 	pub fn new(value: T, span: Span) -> Self {
 		Self { value, span }
 	}
 	/// Map the spanned expression, leaving span as is.
-	pub fn map<U: Acyclic>(self, v: impl FnOnce(T) -> U) -> Spanned<U> {
+	pub fn map<U>(self, v: impl FnOnce(T) -> U) -> Spanned<U> {
 		Spanned {
 			span: self.span,
 			value: v(self.value),
 		}
 	}
 	/// Create [`Spanned`] with the reference to the expression.
-	pub fn as_ref<'a>(&'a self) -> Spanned<&'a T>
-	where
-		&'a T: Acyclic,
-	{
+	pub fn as_ref(&self) -> Spanned<&T> {
 		Spanned {
-			span: self.span.clone(),
+			span: self.span,
 			value: &self.value,
 		}
 	}
 }
 
-impl<T: Debug + Acyclic> Debug for Spanned<T> {
+impl<T: Debug> Debug for Spanned<T> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		let expr = &**self;
 		if f.alternate() {

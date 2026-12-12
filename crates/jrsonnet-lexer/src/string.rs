@@ -14,14 +14,12 @@ fn decode_unicode(chars: &mut Chars) -> Option<u16> {
 
 /// Unescape escape characters in jsonnet string
 pub fn unescape(s: &str) -> Option<String> {
-	let mut chars = s.chars();
 	let mut out = String::with_capacity(s.len());
+	let mut rest = s;
 
-	while let Some(c) = chars.next() {
-		if c != '\\' {
-			out.push(c);
-			continue;
-		}
+	while let Some(pos) = rest.find('\\') {
+		out.push_str(&rest[..pos]);
+		let mut chars = rest[pos + 1..].chars();
 		match chars.next()? {
 			c @ ('\\' | '"' | '\'') => out.push(c),
 			'b' => out.push('\u{0008}'),
@@ -57,6 +55,8 @@ pub fn unescape(s: &str) -> Option<String> {
 			}
 			_ => return None,
 		}
+		rest = chars.as_str();
 	}
+	out.push_str(rest);
 	Some(out)
 }

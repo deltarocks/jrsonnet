@@ -1,262 +1,216 @@
 use std::{
-	cell::RefCell,
 	cmp::Ordering,
 	fmt::{self, Debug, Display},
-	marker::PhantomData,
-	mem::replace,
 	num::NonZeroU32,
-	rc::Rc,
 };
 
-use jrsonnet_gcmodule::{Acyclic, Cc, Trace, cc_dyn};
-use jrsonnet_interner::IStr;
-use jrsonnet_ir::{BinaryOpType, TrivialVal};
-pub use jrsonnet_macros::Thunk;
+use jrsonnet_gc::{
+	GcCell, HeapIStr, HeapLStr, IStr, IntoHeap, LStr, Local, Member, RawGc, RootClone, Rootable,
+	Rooted, Scope, Trace, scope,
+};
+use jrsonnet_ir::BinaryOpType;
 use jrsonnet_types::ValType;
-use rustc_hash::FxHashMap;
 
-pub use crate::arr::{ArrValue, ArrayLike};
+pub use crate::arr::{ArrayLike, HeapArr, LocalArr};
 use crate::{
-	NumValue, ObjValue, Result, SupThis, Unbound, WeakSupThis, bail,
-	error::{Error, ErrorKind::*},
+	HeapObj, LocalObj, NumValue, Result,
+	analyze::TrivialVal,
+	bail,
+	error::{Error, ErrorBox, ErrorKind::*},
 	evaluate::operator::{evaluate_compare_op, evaluate_mod_op},
-	function::FuncVal,
-	gc::WithCapacityExt as _,
+	function::{FuncDesc, HeapFunc, LocalFunc, builtin::Builtin},
 	manifest::{ManifestFormat, ToStringFormat},
 	typed::BoundedUsize,
 };
 
-pub trait ThunkValue: Trace {
-	type Output;
-	fn get(&self) -> Result<Self::Output>;
+pub trait ThunkValue: Debug + 'static {
+	fn get<'s>(&self, s: &mut Scope<'s>) -> Result<LocalVal<'s>>;
 }
 
+jrsonnet_gc::gc_dyn!(dyn ThunkValue);
+
+pub type ThunkFn<E> = for<'x> fn(&mut Scope<'x>, Rooted<'x, E>) -> Result<LocalVal<'x>>;
+
 #[derive(Trace)]
-enum MemoizedClusureThunkInner<D: Trace, T: Trace> {
-	Computed(T),
-	Errored(Error),
+#[gc(drop = deferred, rooted_names(HeapVal = LocalVal))]
+pub enum ThunkState<E: Rootable> {
 	Waiting {
-		env: D,
-		// Carries no data, as it is not a real closure, all the
-		// captured environment is stored in `env` field.
-		#[trace(skip)]
-		closure: fn(D) -> Result<T>,
+		env: E,
+		#[gc(copy)]
+		closure: ThunkFn<E>,
 	},
 	Pending,
+	Computed(HeapVal),
+	Errored(Member<ErrorBox>),
 }
+
 #[derive(Trace)]
-pub struct MemoizedClosureThunk<D: Trace, T: Trace>(RefCell<MemoizedClusureThunkInner<D, T>>);
-impl<D: Trace, T: Trace> MemoizedClosureThunk<D, T> {
-	pub fn new(env: D, closure: fn(D) -> Result<T>) -> Self {
-		Self(RefCell::new(MemoizedClusureThunkInner::Waiting {
-			env,
-			closure,
-		}))
+#[gc(drop = deferred, no_root)]
+pub struct MemoizedClosureThunk<E: Rootable> {
+	state: GcCell<ThunkState<E>>,
+}
+
+impl<E: Rootable> Debug for MemoizedClosureThunk<E> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("MemoizedClosureThunk")
 	}
 }
 
-impl<D: Trace, T: Trace + Clone> ThunkValue for MemoizedClosureThunk<D, T> {
-	type Output = T;
-
-	fn get(&self) -> Result<Self::Output> {
-		match &*self.0.borrow() {
-			MemoizedClusureThunkInner::Computed(v) => return Ok(v.clone()),
-			MemoizedClusureThunkInner::Errored(e) => return Err(e.clone()),
-			MemoizedClusureThunkInner::Pending => return Err(InfiniteRecursionDetected.into()),
-			MemoizedClusureThunkInner::Waiting { .. } => (),
+impl<E: RootClone> ThunkValue for MemoizedClosureThunk<E> {
+	fn get<'s>(&self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		if matches!(&*self.state.borrow(), ThunkState::Waiting { .. }) {
+			self.force(s);
 		}
-		let MemoizedClusureThunkInner::Waiting { env, closure } = replace(
-			&mut *self.0.borrow_mut(),
-			MemoizedClusureThunkInner::Pending,
-		) else {
+		match &*self.state.borrow() {
+			ThunkState::Computed(v) => Ok(v.root(s)),
+			ThunkState::Errored(e) => Err(e.get(s).0.clone()),
+			ThunkState::Pending => Err(InfiniteRecursionDetected.into()),
+			ThunkState::Waiting { .. } => unreachable!(),
+		}
+	}
+}
+
+impl<E: RootClone> MemoizedClosureThunk<E> {
+	fn force(&self, s: &mut Scope<'_>) {
+		scope!(let c, s);
+		let ThunkStateRooted::Waiting { env, closure } =
+			self.state.replace(c, ThunkStateRooted::Pending)
+		else {
 			unreachable!();
 		};
-		let new_value = match closure(env) {
-			Ok(v) => v,
-			Err(e) => {
-				*self.0.borrow_mut() = MemoizedClusureThunkInner::Errored(e.clone());
-				return Err(e);
-			}
+		let state = match closure(c, env) {
+			Ok(v) => ThunkStateRooted::Computed(v),
+			Err(e) => ThunkStateRooted::Errored(c.alloc(ErrorBox(e))),
 		};
-		*self.0.borrow_mut() = MemoizedClusureThunkInner::Computed(new_value.clone());
-		Ok(new_value)
+		self.state.set(state);
 	}
 }
 
-cc_dyn!(
-	/// Lazily evaluated value
-	#[derive(Clone)] Thunk<V: Trace>,
-	ThunkValue<Output = V>,
-	pub fn new() {...}
-);
+#[derive(Trace)]
+#[gc(drop = deferred, rooted_derive(Clone), rooted_names(HeapVal = LocalVal))]
+pub enum HeapThunk {
+	LocalVal(HeapVal),
+	Lazy(Member<dyn ThunkValue>),
+	Err(Member<ErrorBox>),
+}
 
-impl<T: Trace> Thunk<T> {
-	pub fn evaluated(val: T) -> Self
-	where
-		T: Clone,
-	{
-		#[derive(Trace)]
-		struct EvaluatedThunk<T: Trace>(T);
-		impl<T> ThunkValue for EvaluatedThunk<T>
-		where
-			T: Clone + Trace,
-		{
-			type Output = T;
+pub enum ThunkRead<'s> {
+	Done(Result<LocalVal<'s>>),
+	Force(Local<'s, dyn ThunkValue>),
+}
 
-			fn get(&self) -> Result<Self::Output> {
-				Ok(self.0.clone())
-			}
-		}
-		Self::new(EvaluatedThunk(val))
-	}
-	pub fn errored(e: Error) -> Self {
-		#[derive(Trace)]
-		struct ErroredThunk<T: Trace>(Error, PhantomData<T>);
-		impl<T> ThunkValue for ErroredThunk<T>
-		where
-			T: Trace,
-		{
-			type Output = T;
-
-			fn get(&self) -> Result<Self::Output> {
-				Err(self.0.clone())
-			}
-		}
-		Self::new(ErroredThunk(e, PhantomData))
-	}
-	pub fn result(res: Result<T, Error>) -> Self
-	where
-		T: Clone,
-	{
-		match res {
-			Ok(o) => Self::evaluated(o),
-			Err(e) => Self::errored(e),
+impl<'s> ThunkRead<'s> {
+	#[inline]
+	pub fn finish(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		match self {
+			Self::Done(v) => v,
+			Self::Force(t) => t.get(s),
 		}
 	}
 }
 
-impl<T> Thunk<T>
-where
-	T: Trace,
-{
-	pub fn force(&self) -> Result<()> {
-		self.evaluate()?;
-		Ok(())
-	}
-
-	/// Evaluate thunk, or return cached value
-	///
-	/// # Errors
-	///
-	/// - Lazy value evaluation returned error
-	/// - This method was called during inner value evaluation
-	pub fn evaluate(&self) -> Result<T> {
-		self.0.get()
-	}
-}
-
-pub trait ThunkMapper<Input>: Trace {
-	type Output;
-	fn map(self, from: Input) -> Result<Self::Output>;
-}
-impl<Input> Thunk<Input>
-where
-	Input: Trace,
-{
-	pub fn map<M>(self, mapper: M) -> Thunk<M::Output>
-	where
-		M: ThunkMapper<Input>,
-		M::Output: Trace + Clone,
-	{
-		let inner = self;
-		Thunk!(move || {
-			let value = inner.evaluate()?;
-			let mapped = mapper.map(value)?;
-			Ok(mapped)
+impl HeapThunk {
+	#[inline]
+	pub fn read<'s>(&self, s: &Scope<'s>) -> ThunkRead<'s> {
+		ThunkRead::Done(match self {
+			Self::LocalVal(v) => Ok(v.root(s)),
+			Self::Lazy(t) => return ThunkRead::Force(t.root(s)),
+			Self::Err(e) => Err(e.get(s).0.clone()),
 		})
 	}
 }
 
-impl<T: Trace + Clone> From<Result<T>> for Thunk<T> {
-	fn from(value: Result<T>) -> Self {
-		match value {
-			Ok(o) => Self::evaluated(o),
-			Err(e) => Self::errored(e),
+impl<'s> Thunk<'s> {
+	pub const fn evaluated(val: LocalVal<'s>) -> Self {
+		Self::LocalVal(val)
+	}
+	pub fn errored(s: &mut Scope<'s>, e: Error) -> Self {
+		Self::Err(s.alloc(ErrorBox(e)))
+	}
+	pub fn result(s: &mut Scope<'s>, res: Result<LocalVal<'s>>) -> Self {
+		match res {
+			Ok(v) => Self::LocalVal(v),
+			Err(e) => Self::errored(s, e),
+		}
+	}
+	pub fn lazy<'r, R>(s: &mut Scope<'s>, value: R) -> Self
+	where
+		R: IntoHeap<'r>,
+		dyn ThunkValue: jrsonnet_gc::DynCoerce<R::Heap>,
+	{
+		Self::Lazy(s.alloc_dyn::<dyn ThunkValue, R>(value))
+	}
+	pub fn memoized<E: IntoHeap<'s>>(s: &mut Scope<'s>, env: E, closure: ThunkFn<E::Heap>) -> Self
+	where
+		E::Heap: RootClone,
+	{
+		Self::lazy(
+			s,
+			MemoizedClosureThunkRooted::<E::Heap> {
+				state: ThunkStateRooted::Waiting {
+					env: env.into_rooted(),
+					closure,
+				},
+			},
+		)
+	}
+
+	pub fn evaluate(&self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		match self {
+			Self::LocalVal(v) => Ok(v.clone()),
+			Self::Lazy(t) => t.get(s),
+			Self::Err(e) => Err(e.0.clone()),
+		}
+	}
+
+	pub fn force(&self, s: &mut Scope<'s>) -> Result<()> {
+		self.evaluate(s)?;
+		Ok(())
+	}
+
+	pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+		match (a, b) {
+			(Self::Lazy(a), Self::Lazy(b)) => Local::ptr_eq(*a, *b),
+			_ => false,
 		}
 	}
 }
-impl<T, V: Trace> From<T> for Thunk<V>
-where
-	T: ThunkValue<Output = V>,
-{
-	fn from(value: T) -> Self {
-		Self::new(value)
-	}
-}
 
-impl<T: Trace + Default + Clone> Default for Thunk<T> {
-	fn default() -> Self {
-		Self::evaluated(T::default())
-	}
-}
-
-#[derive(Trace, Clone)]
-pub struct CachedUnbound<I, T>
-where
-	I: Unbound<Bound = T>,
-	T: Trace,
-{
-	cache: Cc<RefCell<FxHashMap<WeakSupThis, T>>>,
-	value: I,
-}
-impl<I: Unbound<Bound = T>, T: Trace> CachedUnbound<I, T> {
-	pub fn new(value: I) -> Self {
-		Self {
-			cache: Cc::new(RefCell::new(FxHashMap::new())),
-			value,
-		}
-	}
-}
-impl<I: Unbound<Bound = T>, T: Clone + Trace> Unbound for CachedUnbound<I, T> {
-	type Bound = T;
-	fn bind(&self, sup_this: SupThis) -> Result<T> {
-		let cache_key = sup_this.clone().downgrade();
-		{
-			if let Some(t) = self.cache.borrow().get(&cache_key) {
-				return Ok(t.clone());
-			}
-		}
-		let bound = self.value.bind(sup_this)?;
-
-		{
-			let mut cache = self.cache.borrow_mut();
-			cache.insert(cache_key, bound.clone());
-		}
-
-		Ok(bound)
-	}
-}
-
-impl<T: Debug + Trace> Debug for Thunk<T> {
+impl Debug for Thunk<'_> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(f, "Lazy")
 	}
 }
-impl<T: Trace> PartialEq for Thunk<T> {
-	fn eq(&self, other: &Self) -> bool {
-		Cc::ptr_eq(&self.0, &other.0)
+
+impl Default for Thunk<'_> {
+	fn default() -> Self {
+		Self::LocalVal(LocalVal::Null)
+	}
+}
+
+pub struct LoopVar<'s>(Local<'s, GcCell<HeapVal>>);
+
+impl<'s> LoopVar<'s> {
+	pub fn new(s: &mut Scope<'s>, value: LocalVal<'_>) -> Self {
+		Self(s.alloc_as::<GcCell<HeapVal>>(value))
+	}
+	pub fn get<'c>(&self, s: &Scope<'c>) -> LocalVal<'c> {
+		self.0.get(s)
+	}
+	pub fn set(&self, value: LocalVal<'_>) {
+		self.0.set(value);
 	}
 }
 
 /// Represents a Jsonnet value, which can be sliced or indexed (string or array).
 #[allow(clippy::module_name_repetitions)]
-pub enum IndexableVal {
+pub enum IndexableVal<'s> {
 	/// String.
 	Str(IStr),
 	/// Array.
-	Arr(ArrValue),
+	Arr(LocalArr<'s>),
 }
-impl IndexableVal {
+impl<'s> IndexableVal<'s> {
 	pub fn is_empty(&self) -> bool {
 		match self {
 			Self::Str(s) => s.is_empty(),
@@ -264,9 +218,9 @@ impl IndexableVal {
 		}
 	}
 
-	pub fn to_array(self) -> ArrValue {
+	pub fn to_array(self, s: &mut Scope<'s>) -> LocalArr<'s> {
 		match self {
-			Self::Str(s) => s.chars().collect(),
+			Self::Str(str) => LocalArr::chars(s, str.chars()),
 			Self::Arr(arr) => arr,
 		}
 	}
@@ -276,19 +230,20 @@ impl IndexableVal {
 	///
 	/// For strings, will create a copy of specified interval.
 	///
-	/// For arrays, nothing will be copied on this call, instead [`ArrValue::Slice`] view will be returned.
+	/// For arrays, nothing will be copied on this call, instead [`LocalArr::Slice`] view will be returned.
 	pub fn slice32(
 		self,
+		s: &mut Scope<'s>,
 		index: Option<i32>,
 		end: Option<i32>,
 		step: Option<BoundedUsize<1, { i32::MAX as usize }>>,
 	) -> Result<Self> {
 		match &self {
-			Self::Str(s) => {
+			Self::Str(str) => {
 				let mut computed_len = None;
 				let mut get_len = || {
 					computed_len.unwrap_or_else(|| {
-						let len = s.chars().count();
+						let len = str.chars().count();
 						let _ = computed_len.insert(len);
 						len
 					})
@@ -313,7 +268,7 @@ impl IndexableVal {
 				}
 
 				Ok(Self::Str(
-					(s.chars()
+					(str.chars()
 						.skip(index)
 						.take(end - index)
 						.step_by(step)
@@ -321,7 +276,8 @@ impl IndexableVal {
 					.into(),
 				))
 			}
-			Self::Arr(arr) => Ok(Self::Arr(arr.clone().slice32(
+			Self::Arr(arr) => Ok(Self::Arr(arr.slice32(
+				s,
 				index,
 				end,
 				#[expect(
@@ -334,13 +290,46 @@ impl IndexableVal {
 	}
 }
 
-#[derive(Debug, Clone, Acyclic)]
-pub enum StrValue {
-	Flat(IStr),
-	Tree(Rc<(StrValue, StrValue, usize)>),
+#[derive(Trace)]
+#[gc(rooted_derive(Clone, Debug))]
+pub enum HeapStrValue {
+	Flat(HeapIStr),
+	Loose(HeapLStr),
+	Tree(Member<StrTree>),
 }
-impl StrValue {
-	pub fn concat(a: Self, b: Self) -> Self {
+
+#[derive(Trace)]
+#[gc(non_moving)]
+pub struct StrTree {
+	a: HeapStrValue,
+	b: HeapStrValue,
+	len: usize,
+}
+
+impl Debug for StrTree {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("StrTree")
+			.field("len", &self.len)
+			.finish_non_exhaustive()
+	}
+}
+
+impl HeapStrValue {
+	fn chunks(&self, c: &mut impl FnMut(&str)) {
+		match self {
+			Self::Flat(f) => c(f),
+			Self::Loose(f) => c(f),
+			Self::Tree(t) => {
+				let t = t.pinned();
+				t.a.chunks(c);
+				t.b.chunks(c);
+			}
+		}
+	}
+}
+
+impl<'s> StrValue<'s> {
+	pub fn concat(s: &mut Scope<'s>, a: Self, b: Self) -> Self {
 		// TODO: benchmark for an optimal value, currently just a arbitrary choice
 		const STRING_EXTEND_THRESHOLD: usize = 100;
 
@@ -349,40 +338,30 @@ impl StrValue {
 		} else if b.is_empty() {
 			a
 		} else if a.len() + b.len() < STRING_EXTEND_THRESHOLD {
-			Self::Flat(format!("{a}{b}").into())
+			format!("{a}{b}").into()
 		} else {
 			let len = a.len() + b.len();
-			Self::Tree(Rc::new((a, b, len)))
+			Self::Tree(s.alloc(StrTreeRooted { a, b, len }))
 		}
 	}
-	pub fn chunks(&self, c: &mut impl FnMut(&IStr)) {
-		fn write_buf(s: &StrValue, c: &mut impl FnMut(&IStr)) {
-			match s {
-				StrValue::Flat(f) => c(f),
-				StrValue::Tree(t) => {
-					write_buf(&t.0, c);
-					write_buf(&t.1, c);
-				}
+	pub fn chunks(&self, c: &mut impl FnMut(&str)) {
+		match self {
+			StrValue::Flat(f) => c(f),
+			StrValue::Loose(f) => c(f),
+			StrValue::Tree(t) => {
+				t.a.chunks(c);
+				t.b.chunks(c);
 			}
 		}
-		write_buf(self, c);
 	}
 	pub fn into_flat_in(&self, out: &mut String) {
-		fn write_buf(s: &StrValue, out: &mut String) {
-			match s {
-				StrValue::Flat(f) => out.push_str(f),
-				StrValue::Tree(t) => {
-					write_buf(&t.0, out);
-					write_buf(&t.1, out);
-				}
-			}
-		}
 		out.reserve(self.len());
-		write_buf(self, out);
+		self.chunks(&mut |chunk| out.push_str(chunk));
 	}
 	pub fn into_flat(&self) -> IStr {
 		match self {
 			Self::Flat(f) => f.clone(),
+			Self::Loose(f) => f.intern(),
 			Self::Tree(_) => {
 				let mut buf = String::with_capacity(self.len());
 				Self::into_flat_in(self, &mut buf);
@@ -393,89 +372,267 @@ impl StrValue {
 	pub fn len(&self) -> usize {
 		match self {
 			Self::Flat(v) => v.len(),
-			Self::Tree(t) => t.2,
+			Self::Loose(v) => v.len(),
+			Self::Tree(t) => t.len,
 		}
 	}
 	pub fn is_empty(&self) -> bool {
 		match self {
 			Self::Flat(v) => v.is_empty(),
+			Self::Loose(v) => v.is_empty(),
 			// Can't create non-flat empty string
 			Self::Tree(_) => false,
 		}
 	}
 }
-impl<T> From<T> for StrValue
-where
-	IStr: From<T>,
-{
-	fn from(value: T) -> Self {
+impl From<IStr> for StrValue<'_> {
+	fn from(value: IStr) -> Self {
+		Self::Flat(value)
+	}
+}
+impl From<&str> for StrValue<'_> {
+	fn from(value: &str) -> Self {
 		Self::Flat(IStr::from(value))
 	}
 }
-impl Display for StrValue {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Flat(v) => write!(f, "{v}"),
-			Self::Tree(t) => {
-				write!(f, "{}", t.0)?;
-				write!(f, "{}", t.1)
-			}
-		}
+impl From<String> for StrValue<'_> {
+	fn from(value: String) -> Self {
+		Self::Loose(LStr::new(&value))
 	}
 }
-impl PartialEq for StrValue {
+impl StrValue<'_> {
+	fn flat_str(&self) -> Option<&str> {
+		match self {
+			Self::Flat(f) => Some(f),
+			Self::Loose(f) => Some(f),
+			Self::Tree(_) => None,
+		}
+	}
+	pub fn lookup(&self) -> Option<IStr> {
+		match self {
+			Self::Flat(f) => Some(f.clone()),
+			Self::Loose(f) => f.lookup(),
+			Self::Tree(_) => jrsonnet_gc::lookup_str(&self.cow_str()),
+		}
+	}
+	pub fn cow_str(&self) -> std::borrow::Cow<'_, str> {
+		self.flat_str().map_or_else(
+			|| {
+				let mut buf = String::new();
+				self.into_flat_in(&mut buf);
+				buf.into()
+			},
+			Into::into,
+		)
+	}
+}
+impl Display for StrValue<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let mut result = Ok(());
+		self.chunks(&mut |chunk| {
+			if result.is_ok() {
+				result = f.write_str(chunk);
+			}
+		});
+		result
+	}
+}
+impl PartialEq for StrValue<'_> {
 	// False positive, into_flat returns not StrValue, but IStr, thus no infinite recursion here.
 	#[allow(clippy::unconditional_recursion)]
 	fn eq(&self, other: &Self) -> bool {
-		let a = self.clone().into_flat();
-		let b = other.clone().into_flat();
-		a == b
+		if let (Self::Flat(a), Self::Flat(b)) = (self, other) {
+			return a == b;
+		}
+		self.len() == other.len() && self.cow_str() == other.cow_str()
 	}
 }
-impl Eq for StrValue {}
-impl PartialOrd for StrValue {
+impl Eq for StrValue<'_> {}
+impl PartialOrd for StrValue<'_> {
 	fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
 		Some(self.cmp(other))
 	}
 }
-impl Ord for StrValue {
+impl Ord for StrValue<'_> {
 	fn cmp(&self, other: &Self) -> Ordering {
-		let a = self.clone().into_flat();
-		let b = other.clone().into_flat();
-		a.cmp(&b)
+		self.cow_str().cmp(&other.cow_str())
 	}
 }
 
 /// Represents any valid Jsonnet value.
-#[derive(Debug, Clone, Trace, Default)]
-pub enum Val {
+#[derive(Trace)]
+#[gc(trace_only, drop = deferred)]
+pub enum HeapVal {
 	/// Represents a Jsonnet boolean.
 	Bool(bool),
 	/// Represents a Jsonnet null value.
-	#[default]
 	Null,
 	/// Represents a Jsonnet string.
-	Str(StrValue),
+	Str(HeapIStr),
+	StrLoose(HeapLStr),
+	StrTree(Member<StrTree>),
 	/// Represents a Jsonnet number.
 	/// Should be finite, and not NaN
 	/// This restriction isn't enforced by enum, as enum field can't be marked as private
 	Num(NumValue),
 	/// Experimental bigint
 	#[cfg(feature = "exp-bigint")]
-	BigInt(#[trace(skip)] Box<num_bigint::BigInt>),
+	BigInt(Member<BigIntBox>),
 	/// Represents a Jsonnet array.
-	Arr(ArrValue),
+	Arr(HeapArr),
 	/// Represents a Jsonnet object.
-	Obj(ObjValue),
+	Obj(HeapObj),
 	/// Represents a Jsonnet function.
-	Func(FuncVal),
+	Func(Member<FuncDesc>),
+	FuncStatic(&'static &'static dyn Builtin),
+	FuncBuiltin(Member<dyn Builtin>),
 }
 
-#[cfg(target_pointer_width = "64")]
-static_assertions::assert_eq_size!(Val, [u8; 24]);
+#[derive(Clone, Debug)]
+// With the default 1-byte tag the value is written to the stack in 1/4/8-byte pieces and read back with
+// loads of other widths, which defeats store-to-load forwarding: every such copy stalls
+#[repr(usize)]
+pub enum LocalVal<'s> {
+	Bool(bool),
+	Null,
+	Str(StrValue<'s>),
+	Num(NumValue),
+	#[cfg(feature = "exp-bigint")]
+	BigInt(Local<'s, BigIntBox>),
+	Arr(LocalArr<'s>),
+	Obj(LocalObj<'s>),
+	Func(LocalFunc<'s>),
+}
 
-impl From<IndexableVal> for Val {
-	fn from(v: IndexableVal) -> Self {
+unsafe impl Rootable for HeapVal {
+	type Rooted<'s> = LocalVal<'s>;
+	#[inline]
+	unsafe fn unroot(rooted: LocalVal<'_>) -> Self {
+		unsafe {
+			match rooted {
+				LocalVal::Bool(v) => Self::Bool(v),
+				LocalVal::Null => Self::Null,
+				LocalVal::Str(StrValue::Flat(v)) => Self::Str(HeapIStr::unroot(v)),
+				LocalVal::Str(StrValue::Loose(v)) => Self::StrLoose(HeapLStr::unroot(v)),
+				LocalVal::Str(StrValue::Tree(v)) => Self::StrTree(Member::unroot(v)),
+				LocalVal::Num(v) => Self::Num(v),
+				#[cfg(feature = "exp-bigint")]
+				LocalVal::BigInt(v) => Self::BigInt(Member::unroot(v)),
+				LocalVal::Arr(v) => Self::Arr(HeapArr::unroot(v)),
+				LocalVal::Obj(v) => Self::Obj(HeapObj::unroot(v)),
+				LocalVal::Func(LocalFunc::Normal(v)) => Self::Func(Member::unroot(v)),
+				LocalVal::Func(LocalFunc::Static(v)) => Self::FuncStatic(v),
+				LocalVal::Func(LocalFunc::Builtin(v)) => Self::FuncBuiltin(Member::unroot(v)),
+			}
+		}
+	}
+	#[inline]
+	fn visit_locals(rooted: &LocalVal<'_>, f: &mut dyn FnMut(RawGc)) {
+		match rooted {
+			LocalVal::Bool(_)
+			| LocalVal::Null
+			| LocalVal::Num(_)
+			| LocalVal::Func(LocalFunc::Static(_)) => {}
+			LocalVal::Str(v) => HeapStrValue::visit_locals(v, f),
+			#[cfg(feature = "exp-bigint")]
+			LocalVal::BigInt(v) => Member::<BigIntBox>::visit_locals(v, f),
+			LocalVal::Arr(v) => HeapArr::visit_locals(v, f),
+			LocalVal::Obj(v) => HeapObj::visit_locals(v, f),
+			LocalVal::Func(v) => HeapFunc::visit_locals(v, f),
+		}
+	}
+}
+
+impl RootClone for HeapVal {
+	#[inline]
+	fn root<'s>(&self, scope: &Scope<'s>) -> LocalVal<'s> {
+		match self {
+			Self::Bool(v) => LocalVal::Bool(*v),
+			Self::Null => LocalVal::Null,
+			Self::Str(v) => LocalVal::Str(StrValue::Flat(v.root(scope))),
+			Self::StrLoose(v) => LocalVal::Str(StrValue::Loose(v.root(scope))),
+			Self::StrTree(v) => LocalVal::Str(StrValue::Tree(v.root(scope))),
+			Self::Num(v) => LocalVal::Num(*v),
+			#[cfg(feature = "exp-bigint")]
+			Self::BigInt(v) => LocalVal::BigInt(v.root(scope)),
+			Self::Arr(v) => LocalVal::Arr(v.root(scope)),
+			Self::Obj(v) => LocalVal::Obj(v.root(scope)),
+			Self::Func(v) => LocalVal::Func(LocalFunc::Normal(v.root(scope))),
+			Self::FuncStatic(v) => LocalVal::Func(LocalFunc::Static(v)),
+			Self::FuncBuiltin(v) => LocalVal::Func(LocalFunc::Builtin(v.root(scope))),
+		}
+	}
+	#[inline]
+	unsafe fn copy_unrooted(&self) -> Self {
+		unsafe {
+			match self {
+				Self::Bool(v) => Self::Bool(*v),
+				Self::Null => Self::Null,
+				Self::Str(v) => Self::Str(v.copy_unrooted()),
+				Self::StrLoose(v) => Self::StrLoose(v.copy_unrooted()),
+				Self::StrTree(v) => Self::StrTree(v.copy_unrooted()),
+				Self::Num(v) => Self::Num(*v),
+				#[cfg(feature = "exp-bigint")]
+				Self::BigInt(v) => Self::BigInt(v.copy_unrooted()),
+				Self::Arr(v) => Self::Arr(v.copy_unrooted()),
+				Self::Obj(v) => Self::Obj(v.copy_unrooted()),
+				Self::Func(v) => Self::Func(v.copy_unrooted()),
+				Self::FuncStatic(v) => Self::FuncStatic(v),
+				Self::FuncBuiltin(v) => Self::FuncBuiltin(v.copy_unrooted()),
+			}
+		}
+	}
+}
+
+impl<'r> IntoHeap<'r> for LocalVal<'r> {
+	type Heap = HeapVal;
+	#[inline]
+	fn into_rooted(self) -> LocalVal<'r> {
+		self
+	}
+}
+
+#[cfg(feature = "exp-bigint")]
+#[derive(Trace, Debug)]
+#[gc(drop = deferred)]
+pub struct BigIntBox(#[gc(leaf)] pub num_bigint::BigInt);
+
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(LocalVal<'static>, [u8; 24]);
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(HeapVal, [u8; 16]);
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(HeapThunk, [u8; 16]);
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(crate::ctx::ContextHead, [u8; 40]);
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(crate::function::FuncDesc, [u8; 56]);
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(crate::obj::StaticShapeOopObject, [u8; 32]);
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(crate::obj::OopObject, [u8; 40]);
+
+const _: () = assert!(
+	!std::mem::needs_drop::<HeapVal>()
+		&& !std::mem::needs_drop::<HeapThunk>()
+		&& !std::mem::needs_drop::<crate::ctx::ContextInternal>()
+		&& !std::mem::needs_drop::<crate::ObjValueInner>()
+);
+
+#[allow(dead_code)]
+fn _covariant<'a, 'b: 'a>(v: LocalVal<'b>, t: Thunk<'b>) -> (LocalVal<'a>, Thunk<'a>) {
+	(v, t)
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for LocalVal<'_> {
+	fn default() -> Self {
+		Self::Null
+	}
+}
+
+impl<'s> From<IndexableVal<'s>> for LocalVal<'s> {
+	fn from(v: IndexableVal<'s>) -> Self {
 		match v {
 			IndexableVal::Str(s) => Self::string(s),
 			IndexableVal::Arr(a) => Self::Arr(a),
@@ -483,7 +640,7 @@ impl From<IndexableVal> for Val {
 	}
 }
 
-impl Val {
+impl<'s> LocalVal<'s> {
 	pub const fn as_bool(&self) -> Option<bool> {
 		match self {
 			Self::Bool(v) => Some(*v),
@@ -496,7 +653,7 @@ impl Val {
 			_ => None,
 		}
 	}
-	pub fn as_str(&self) -> Option<&StrValue> {
+	pub fn as_str(&self) -> Option<&StrValue<'s>> {
 		match self {
 			Self::Str(s) => Some(s),
 			_ => None,
@@ -511,25 +668,25 @@ impl Val {
 	#[cfg(feature = "exp-bigint")]
 	pub fn as_bigint(&self) -> Option<num_bigint::BigInt> {
 		match self {
-			Self::BigInt(n) => Some(*n.clone()),
+			Self::BigInt(n) => Some(n.0.clone()),
 			_ => None,
 		}
 	}
-	pub fn as_arr(&self) -> Option<ArrValue> {
+	pub fn as_arr(&self) -> Option<LocalArr<'s>> {
 		match self {
-			Self::Arr(a) => Some(a.clone()),
+			Self::Arr(a) => Some(*a),
 			_ => None,
 		}
 	}
-	pub fn as_obj(&self) -> Option<ObjValue> {
+	pub fn as_obj(&self) -> Option<LocalObj<'s>> {
 		match self {
-			Self::Obj(o) => Some(o.clone()),
+			Self::Obj(o) => Some(*o),
 			_ => None,
 		}
 	}
-	pub fn as_func(&self) -> Option<FuncVal> {
+	pub fn as_func(&self) -> Option<LocalFunc<'s>> {
 		match self {
-			Self::Func(f) => Some(f.clone()),
+			Self::Func(f) => Some(*f),
 			_ => None,
 		}
 	}
@@ -548,24 +705,28 @@ impl Val {
 		}
 	}
 
-	pub fn manifest(&self, format: impl ManifestFormat) -> Result<String> {
-		fn manifest_dyn(val: &Val, manifest: &dyn ManifestFormat) -> Result<String> {
-			manifest.manifest(val)
+	pub fn manifest(&self, s: &mut Scope<'s>, format: impl ManifestFormat) -> Result<String> {
+		fn manifest_dyn<'s>(
+			s: &mut Scope<'s>,
+			val: &LocalVal<'s>,
+			manifest: &dyn ManifestFormat,
+		) -> Result<String> {
+			manifest.manifest(s, val)
 		}
-		manifest_dyn(self, &format)
+		manifest_dyn(s, self, &format)
 	}
 
-	pub fn to_string(&self) -> Result<IStr> {
+	pub fn to_string(&self, s: &mut Scope<'s>) -> Result<IStr> {
 		Ok(match self {
 			Self::Bool(true) => "true".into(),
 			Self::Bool(false) => "false".into(),
 			Self::Null => "null".into(),
 			Self::Str(s) => s.clone().into_flat(),
-			_ => self.manifest(ToStringFormat).map(IStr::from)?,
+			_ => self.manifest(s, ToStringFormat).map(IStr::from)?,
 		})
 	}
 
-	pub fn into_indexable(self) -> Result<IndexableVal> {
+	pub fn into_indexable(self) -> Result<IndexableVal<'s>> {
 		Ok(match self {
 			Self::Str(s) => IndexableVal::Str(s.into_flat()),
 			Self::Arr(arr) => IndexableVal::Arr(arr),
@@ -573,10 +734,10 @@ impl Val {
 		})
 	}
 
-	pub fn function(function: impl Into<FuncVal>) -> Self {
+	pub fn function(function: impl Into<LocalFunc<'s>>) -> Self {
 		Self::Func(function.into())
 	}
-	pub fn string(string: impl Into<StrValue>) -> Self {
+	pub fn string(string: impl Into<StrValue<'s>>) -> Self {
 		Self::Str(string.into())
 	}
 	pub fn num(num: impl Into<NumValue>) -> Self {
@@ -588,44 +749,41 @@ impl Val {
 	{
 		Ok(Self::Num(num.try_into()?))
 	}
-	pub fn arr(a: impl ArrayLike) -> Self {
-		Self::Arr(ArrValue::new(a))
-	}
 
-	pub fn try_cmp(a: &Val, b: &Val) -> Result<Ordering> {
-		evaluate_compare_op(a, b, BinaryOpType::Lt)
+	pub fn try_cmp(s: &mut Scope<'s>, a: &Self, b: &Self) -> Result<Ordering> {
+		evaluate_compare_op(s, a, b, BinaryOpType::Lt)
 	}
-	pub fn try_mod(a: &Val, b: &Val) -> Result<Val> {
-		evaluate_mod_op(a, b)
+	pub fn try_mod(s: &mut Scope<'s>, a: &Self, b: &Self) -> Result<Self> {
+		evaluate_mod_op(s, a, b)
 	}
 }
 
-impl From<IStr> for Val {
+impl From<IStr> for LocalVal<'_> {
 	fn from(value: IStr) -> Self {
 		Self::string(value)
 	}
 }
-impl From<String> for Val {
+impl From<String> for LocalVal<'_> {
 	fn from(value: String) -> Self {
 		Self::string(value)
 	}
 }
-impl From<&str> for Val {
+impl From<&str> for LocalVal<'_> {
 	fn from(value: &str) -> Self {
 		Self::string(value)
 	}
 }
-impl From<ObjValue> for Val {
-	fn from(value: ObjValue) -> Self {
+impl<'s> From<LocalObj<'s>> for LocalVal<'s> {
+	fn from(value: LocalObj<'s>) -> Self {
 		Self::Obj(value)
 	}
 }
-impl From<bool> for Val {
+impl From<bool> for LocalVal<'_> {
 	fn from(value: bool) -> Self {
 		Self::Bool(value)
 	}
 }
-impl From<TrivialVal> for Val {
+impl From<TrivialVal> for LocalVal<'_> {
 	fn from(tv: TrivialVal) -> Self {
 		match tv {
 			TrivialVal::Null => Self::Null,
@@ -636,23 +794,23 @@ impl From<TrivialVal> for Val {
 	}
 }
 
-const fn is_function_like(val: &Val) -> bool {
-	matches!(val, Val::Func(_))
+const fn is_function_like(val: &LocalVal<'_>) -> bool {
+	matches!(val, LocalVal::Func(_))
 }
 
 /// Native implementation of `std.primitiveEquals`
-pub fn primitive_equals(val_a: &Val, val_b: &Val) -> Result<bool> {
+pub fn primitive_equals(val_a: &LocalVal<'_>, val_b: &LocalVal<'_>) -> Result<bool> {
 	Ok(match (val_a, val_b) {
-		(Val::Bool(a), Val::Bool(b)) => a == b,
-		(Val::Null, Val::Null) => true,
-		(Val::Str(a), Val::Str(b)) => a == b,
-		(Val::Num(a), Val::Num(b)) => (a.get() - b.get()).abs() <= f64::EPSILON,
+		(LocalVal::Bool(a), LocalVal::Bool(b)) => a == b,
+		(LocalVal::Null, LocalVal::Null) => true,
+		(LocalVal::Str(a), LocalVal::Str(b)) => a == b,
+		(LocalVal::Num(a), LocalVal::Num(b)) => (a.get() - b.get()).abs() <= f64::EPSILON,
 		#[cfg(feature = "exp-bigint")]
-		(Val::BigInt(a), Val::BigInt(b)) => a == b,
-		(Val::Arr(_), Val::Arr(_)) => {
+		(LocalVal::BigInt(a), LocalVal::BigInt(b)) => a.0 == b.0,
+		(LocalVal::Arr(_), LocalVal::Arr(_)) => {
 			bail!("primitiveEquals operates on primitive types, got array")
 		}
-		(Val::Obj(_), Val::Obj(_)) => {
+		(LocalVal::Obj(_), LocalVal::Obj(_)) => {
 			bail!("primitiveEquals operates on primitive types, got object")
 		}
 		(a, b) if is_function_like(a) && is_function_like(b) => {
@@ -663,50 +821,60 @@ pub fn primitive_equals(val_a: &Val, val_b: &Val) -> Result<bool> {
 }
 
 /// Native implementation of `std.equals`
-pub fn equals(val_a: &Val, val_b: &Val) -> Result<bool> {
+pub fn equals<'s>(s: &mut Scope<'s>, val_a: &LocalVal<'s>, val_b: &LocalVal<'s>) -> Result<bool> {
 	if val_a.value_type() != val_b.value_type() {
 		return Ok(false);
 	}
 	match (val_a, val_b) {
-		(Val::Arr(a), Val::Arr(b)) => {
-			if ArrValue::ptr_eq(a, b) {
+		(LocalVal::Arr(a), LocalVal::Arr(b)) => {
+			if LocalArr::ptr_eq(*a, *b) {
 				return Ok(true);
 			}
 			if a.len32() != b.len32() {
 				return Ok(false);
 			}
-			for (a, b) in a.iter().zip(b.iter()) {
-				if !equals(&a?, &b?)? {
+			for i in 0..a.len32() {
+				scope!(let c, s);
+				let a = a.get32(c, i)?.expect("length checked");
+				let b = b.get32(c, i)?.expect("length checked");
+				if !equals(c, &a, &b)? {
 					return Ok(false);
 				}
 			}
 			Ok(true)
 		}
-		(Val::Obj(a), Val::Obj(b)) => {
-			if ObjValue::ptr_eq(a, b) {
+		(LocalVal::Obj(a), LocalVal::Obj(b)) => {
+			if LocalObj::ptr_eq(*a, *b) {
 				return Ok(true);
 			}
 			let fields = a.fields(
+				s,
 				#[cfg(feature = "exp-preserve-order")]
 				false,
 			);
 			if fields
 				!= b.fields(
+					s,
 					#[cfg(feature = "exp-preserve-order")]
 					false,
 				) {
 				return Ok(false);
 			}
 			for field in fields {
-				if !equals(
-					&a.get(field.clone())?.expect("field exists"),
-					&b.get(field)?.expect("field exists"),
-				)? {
+				scope!(let c, s);
+				let av = a.get(c, field.clone())?.expect("field exists");
+				let bv = b.get(c, field)?.expect("field exists");
+				if !equals(c, &av, &bv)? {
 					return Ok(false);
 				}
 			}
 			Ok(true)
 		}
 		(a, b) => Ok(primitive_equals(a, b)?),
+	}
+}
+impl From<char> for StrValue<'_> {
+	fn from(value: char) -> Self {
+		Self::Flat(IStr::from(value))
 	}
 }

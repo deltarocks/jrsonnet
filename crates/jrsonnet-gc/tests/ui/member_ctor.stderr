@@ -1,0 +1,7 @@
+error[E0560]: struct `jrsonnet_gc::Member<u32>` has no field named `ptr`
+ --> tests/ui/member_ctor.rs:5:3
+  |
+5 |         ptr: std::ptr::NonNull::dangling(),
+  |         ^^^ `jrsonnet_gc::Member<_>` does not have this field
+  |
+  = note: all struct fields are already assigned

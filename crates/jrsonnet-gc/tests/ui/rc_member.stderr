@@ -1,0 +1,35 @@
+error[E0277]: `jrsonnet_gc::Member<u32>` may hold gc pointers, but is used where it won't be traced
+ --> tests/ui/rc_member.rs:6:5
+  |
+6 |     c: std::rc::Rc<Member<u32>>,
+  |        ^^^^^^^^^^^^^^^^^^^^^^^^ the trait `NoGc` is not implemented for `jrsonnet_gc::Member<u32>`
+  |
+  = note: contents of `Rc`, `Arc`, `RefCell`, `Cell` and `OnceCell`, set elements, map keys, and `#[gc(leaf)]` or `#[derive(Leaf)]` fields are not traced
+  = note: use `GcCell`, `GcOnceCell`, `GcCellVec` or `GcCellMap` for traced containers, and `#[derive(Leaf)]` for plain data
+  = help: the following other types implement trait `NoGc`:
+            ()
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+            (A, B, C, D, E, F, G, H)
+          and $N others
+  = note: required for `Rc<jrsonnet_gc::Member<u32>>` to implement `jrsonnet_gc::Trace`
+
+error[E0277]: `jrsonnet_gc::Member<u32>` may hold gc pointers, but is used where it won't be traced
+ --> tests/ui/rc_member.rs:6:2
+  |
+3 | #[derive(Trace)]
+  |          ----- required by a bound introduced by this call
+...
+6 |     c: std::rc::Rc<Member<u32>>,
+  |     ^ the trait `jrsonnet_gc::Trace` is not implemented for `Rc<jrsonnet_gc::Member<u32>>`
+  |
+  = note: the trait bound `Rc<jrsonnet_gc::Member<u32>>: jrsonnet_gc::Trace` is not satisfied
+  = note: required for `Rc<jrsonnet_gc::Member<u32>>` to implement `jrsonnet_gc::Trace`
+help: consider borrowing here
+  |
+6 |     &c: std::rc::Rc<Member<u32>>,
+  |     +

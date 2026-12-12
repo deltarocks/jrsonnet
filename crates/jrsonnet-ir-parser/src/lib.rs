@@ -1,17 +1,13 @@
-use jrsonnet_gcmodule::Acyclic;
+use bumpalo::{Bump, collections::Vec as BVec};
 use jrsonnet_ir::{
 	ArgsDesc, AssertExpr, AssertStmt, BinaryOp, BinaryOpType, BindSpec, CompSpec, Destruct, Expr,
-	ExprParam, ExprParams, FieldMember, FieldName, ForSpecData, IStr, IdentityKind, IfElse,
-	IfSpecData, ImportKind, IndexPart, NumValue, ObjBody, ObjComp, ObjMembers, Slice, SliceDesc,
-	Source, Span, Spanned, TrivialVal, UnaryOpType, Visibility,
+	ExprParam, ExprParams, FieldMember, FieldName, ForSpecData, IdentityKind, IfElse, IfSpecData,
+	ImportKind, IndexPart, NumValue, ObjBody, ObjComp, ObjMembers, Slice, SliceDesc, Span, Spanned,
+	TrivialVal, UnaryOpType, Visibility,
 };
 use jrsonnet_lexer::{
 	Lexeme, Lexer, Span as LexSpan, SyntaxKind, T, collect_lexed_str_block, unescape,
 };
-
-pub struct ParserSettings {
-	pub source: Source,
-}
 
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -30,26 +26,34 @@ type Result<T> = std::result::Result<T, ParseError>;
 struct Parser<'a> {
 	lexemes: Vec<Lexeme<'a>>,
 	offset: usize,
-	source: Source,
+	arena: &'a Bump,
 }
 
 impl<'a> Parser<'a> {
-	fn new(code: &'a str, source: Source) -> Self {
+	fn new(code: &'a str, arena: &'a Bump) -> Self {
+		let mut lexemes = Vec::with_capacity(code.len() / 4);
+		lexemes.extend(Lexer::new(code).filter(|l| {
+			!matches!(
+				l.kind,
+				SyntaxKind::WHITESPACE
+					| SyntaxKind::SINGLE_LINE_SLASH_COMMENT
+					| SyntaxKind::SINGLE_LINE_HASH_COMMENT
+					| SyntaxKind::MULTI_LINE_COMMENT
+			)
+		}));
 		Self {
-			lexemes: Lexer::new(code)
-				.filter(|l| {
-					!matches!(
-						l.kind,
-						SyntaxKind::WHITESPACE
-							| SyntaxKind::SINGLE_LINE_SLASH_COMMENT
-							| SyntaxKind::SINGLE_LINE_HASH_COMMENT
-							| SyntaxKind::MULTI_LINE_COMMENT
-					)
-				})
-				.collect(),
+			lexemes,
 			offset: 0,
-			source,
+			arena,
 		}
+	}
+
+	fn alloc<T>(&self, value: T) -> &'a T {
+		self.arena.alloc(value)
+	}
+
+	fn vec<T>(&self) -> BVec<'a, T> {
+		BVec::new_in(self.arena)
 	}
 
 	fn peek(&self) -> SyntaxKind {
@@ -83,7 +87,7 @@ impl<'a> Parser<'a> {
 		let start = self.span_start();
 		self.eat_any();
 		let end = self.span_end();
-		Span(self.source.clone(), start, end)
+		Span(start, end)
 	}
 
 	fn at_eof(&self) -> bool {
@@ -127,7 +131,7 @@ impl<'a> Parser<'a> {
 		let start = self.span_start();
 		self.eat(t)?;
 		let end = self.span_end();
-		Ok(Span(self.source.clone(), start, end))
+		Ok(Span(start, end))
 	}
 
 	fn span_start(&self) -> u32 {
@@ -148,47 +152,57 @@ impl<'a> Parser<'a> {
 		if self.offset == self.lexemes.len() {
 			let pos = self.lexemes.last().map_or(0, |v| v.range.1);
 			return ParseError {
-				location: Span(self.source.clone(), pos, pos),
+				location: Span(pos, pos),
 				message,
 			};
 		}
 		let LexSpan(start, end) = self.lexemes[self.offset].range;
 		ParseError {
-			location: Span(self.source.clone(), start, end),
+			location: Span(start, end),
 			message,
 		}
 	}
 }
 
-fn spanned<T: Acyclic>(
-	p: &mut Parser<'_>,
-	cb: impl FnOnce(&mut Parser<'_>) -> Result<T>,
+fn spanned<'a, T>(
+	p: &mut Parser<'a>,
+	cb: impl FnOnce(&mut Parser<'a>) -> Result<T>,
 ) -> Result<Spanned<T>> {
 	let start = p.span_start();
 	let v = cb(p)?;
 	let end = p.span_end();
-	Ok(Spanned::new(v, Span(p.source.clone(), start, end)))
+	Ok(Spanned::new(v, Span(start, end)))
 }
 
-fn parse_string_content(p: &mut Parser<'_>) -> Result<IStr> {
+fn parse_string_content<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
 	let kind = p.peek();
 	let text = p.text();
-	let s = match kind {
-		SyntaxKind::STRING_DOUBLE => {
+	let s: &'a str = match kind {
+		SyntaxKind::STRING_DOUBLE | SyntaxKind::STRING_SINGLE => {
 			let inner = &text[1..text.len() - 1];
-			unescape(inner).ok_or_else(|| p.error("invalid string escape".into()))?
-		}
-		SyntaxKind::STRING_SINGLE => {
-			let inner = &text[1..text.len() - 1];
-			unescape(inner).ok_or_else(|| p.error("invalid string escape".into()))?
+			if inner.contains('\\') {
+				let unescaped =
+					unescape(inner).ok_or_else(|| p.error("invalid string escape".into()))?;
+				p.arena.alloc_str(&unescaped)
+			} else {
+				inner
+			}
 		}
 		SyntaxKind::STRING_DOUBLE_VERBATIM => {
 			let inner = &text[2..text.len() - 1];
-			inner.replace("\"\"", "\"")
+			if inner.contains("\"\"") {
+				p.arena.alloc_str(&inner.replace("\"\"", "\""))
+			} else {
+				inner
+			}
 		}
 		SyntaxKind::STRING_SINGLE_VERBATIM => {
 			let inner = &text[2..text.len() - 1];
-			inner.replace("''", "'")
+			if inner.contains("''") {
+				p.arena.alloc_str(&inner.replace("''", "'"))
+			} else {
+				inner
+			}
 		}
 		SyntaxKind::STRING_BLOCK => {
 			let inner = &text[3..];
@@ -204,12 +218,12 @@ fn parse_string_content(p: &mut Parser<'_>) -> Result<IStr> {
 			if !collected.truncate {
 				result.push('\n');
 			}
-			result
+			p.arena.alloc_str(&result)
 		}
 		_ => return Err(p.error(format!("expected string, got {}", p.current_desc()))),
 	};
 	p.eat_any();
-	Ok(s.into())
+	Ok(s)
 }
 
 fn is_string_token(kind: SyntaxKind) -> bool {
@@ -240,16 +254,16 @@ fn parse_number(p: &mut Parser<'_>) -> Result<NumValue> {
 	Ok(v)
 }
 
-fn ident(p: &mut Parser<'_>) -> Result<IStr> {
+fn ident<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
 	if !p.at(SyntaxKind::IDENT) {
 		return Err(p.error(format!("expected identifier, got {}", p.current_desc())));
 	}
 	let text = p.text();
 	p.eat_any();
-	Ok(IStr::from(text))
+	Ok(text)
 }
 
-fn assert_stmt(p: &mut Parser<'_>) -> Result<AssertStmt> {
+fn assert_stmt<'a>(p: &mut Parser<'a>) -> Result<AssertStmt<'a>> {
 	p.eat(T![assert])?;
 	let assertion = spanned(p, expr)?;
 	let message = if p.try_eat(T![:]) {
@@ -260,13 +274,13 @@ fn assert_stmt(p: &mut Parser<'_>) -> Result<AssertStmt> {
 	Ok(AssertStmt { assertion, message })
 }
 
-fn if_spec_data(p: &mut Parser<'_>) -> Result<IfSpecData> {
+fn if_spec_data<'a>(p: &mut Parser<'a>) -> Result<IfSpecData<'a>> {
 	let v = spanned(p, |p| p.eat(T![if]))?;
 	let cond = expr(p)?;
 	Ok(IfSpecData { span: v.span, cond })
 }
 
-fn if_else(p: &mut Parser<'_>) -> Result<IfElse> {
+fn if_else<'a>(p: &mut Parser<'a>) -> Result<IfElse<'a>> {
 	let cond = if_spec_data(p)?;
 	p.eat(T![then])?;
 	let cond_then = expr(p)?;
@@ -282,7 +296,7 @@ fn if_else(p: &mut Parser<'_>) -> Result<IfElse> {
 	})
 }
 
-fn slice_desc(p: &mut Parser<'_>, start: Option<Spanned<Expr>>) -> Result<SliceDesc> {
+fn slice_desc<'a>(p: &mut Parser<'a>, start: Option<Spanned<Expr<'a>>>) -> Result<SliceDesc<'a>> {
 	p.eat(T![:])?;
 	let end = if !p.at(T![:]) && !p.at(T![']']) {
 		Some(spanned(p, expr)?)
@@ -301,7 +315,7 @@ fn slice_desc(p: &mut Parser<'_>, start: Option<Spanned<Expr>>) -> Result<SliceD
 	Ok(SliceDesc { start, end, step })
 }
 
-fn destruct(p: &mut Parser<'_>) -> Result<Destruct> {
+fn destruct<'a>(p: &mut Parser<'a>) -> Result<Destruct<'a>> {
 	if p.at(SyntaxKind::IDENT) {
 		return Ok(Destruct::Full(spanned(p, ident)?));
 	}
@@ -326,7 +340,7 @@ fn destruct(p: &mut Parser<'_>) -> Result<Destruct> {
 }
 
 #[cfg(feature = "exp-destruct")]
-fn destruct_rest(p: &mut Parser<'_>) -> Result<jrsonnet_ir::DestructRest> {
+fn destruct_rest<'a>(p: &mut Parser<'a>) -> Result<jrsonnet_ir::DestructRest<'a>> {
 	p.eat(T![...])?;
 	if p.at(SyntaxKind::IDENT) {
 		Ok(jrsonnet_ir::DestructRest::Keep(ident(p)?))
@@ -336,11 +350,11 @@ fn destruct_rest(p: &mut Parser<'_>) -> Result<jrsonnet_ir::DestructRest> {
 }
 
 #[cfg(feature = "exp-destruct")]
-fn destruct_array(p: &mut Parser<'_>) -> Result<Destruct> {
+fn destruct_array<'a>(p: &mut Parser<'a>) -> Result<Destruct<'a>> {
 	p.eat(T!['['])?;
-	let mut start = Vec::new();
+	let mut start = p.vec();
 	let mut rest = None;
-	let mut end = Vec::new();
+	let mut end = p.vec();
 	if !p.at(T![']']) {
 		loop {
 			if p.at(T![...]) {
@@ -370,13 +384,17 @@ fn destruct_array(p: &mut Parser<'_>) -> Result<Destruct> {
 		}
 	}
 	p.eat(T![']'])?;
-	Ok(Destruct::Array { start, rest, end })
+	Ok(Destruct::Array {
+		start: start.into_bump_slice(),
+		rest,
+		end: end.into_bump_slice(),
+	})
 }
 
 #[cfg(feature = "exp-destruct")]
-fn destruct_object(p: &mut Parser<'_>) -> Result<Destruct> {
+fn destruct_object<'a>(p: &mut Parser<'a>) -> Result<Destruct<'a>> {
 	p.eat(T!['{'])?;
-	let mut fields = Vec::new();
+	let mut fields = p.vec();
 	let mut rest = None;
 	if !p.at(T!['}']) {
 		loop {
@@ -406,14 +424,17 @@ fn destruct_object(p: &mut Parser<'_>) -> Result<Destruct> {
 		}
 	}
 	p.eat(T!['}'])?;
-	Ok(Destruct::Object { fields, rest })
+	Ok(Destruct::Object {
+		fields: fields.into_bump_slice(),
+		rest,
+	})
 }
 
-fn params(p: &mut Parser<'_>) -> Result<ExprParams> {
+fn params<'a>(p: &mut Parser<'a>) -> Result<ExprParams<'a>> {
 	if p.at(T![')']) {
-		return Ok(ExprParams::new(Vec::new()));
+		return Ok(ExprParams::new(&[]));
 	}
-	let mut result = Vec::new();
+	let mut result = p.vec();
 	loop {
 		let d = destruct(p)?;
 		let default = if p.try_eat(T![=]) {
@@ -432,16 +453,16 @@ fn params(p: &mut Parser<'_>) -> Result<ExprParams> {
 			break;
 		}
 	}
-	Ok(ExprParams::new(result))
+	Ok(ExprParams::new(result.into_bump_slice()))
 }
 
-fn args(p: &mut Parser<'_>) -> Result<ArgsDesc> {
+fn args<'a>(p: &mut Parser<'a>) -> Result<ArgsDesc<'a>> {
 	if p.at(T![')']) {
-		return Ok(ArgsDesc::new(Vec::new(), Vec::new(), Vec::new()));
+		return Ok(ArgsDesc::new(&[], &[], &[]));
 	}
-	let mut unnamed = Vec::new();
-	let mut names = Vec::new();
-	let mut values = Vec::new();
+	let mut unnamed = p.vec();
+	let mut names = p.vec();
+	let mut values = p.vec();
 	let mut named_started = false;
 	loop {
 		let is_named = p.at(SyntaxKind::IDENT) && {
@@ -449,7 +470,7 @@ fn args(p: &mut Parser<'_>) -> Result<ArgsDesc> {
 			next_offset < p.lexemes.len() && p.lexemes[next_offset].kind == T![=]
 		};
 		if is_named {
-			let name: IStr = ident(p)?;
+			let name = ident(p)?;
 			p.eat(T![=])?;
 
 			names.push(name);
@@ -468,10 +489,14 @@ fn args(p: &mut Parser<'_>) -> Result<ArgsDesc> {
 			break;
 		}
 	}
-	Ok(ArgsDesc::new(unnamed, names, values))
+	Ok(ArgsDesc::new(
+		unnamed.into_bump_slice(),
+		names.into_bump_slice(),
+		values.into_bump_slice(),
+	))
 }
 
-fn bind(p: &mut Parser<'_>) -> Result<BindSpec> {
+fn bind<'a>(p: &mut Parser<'a>) -> Result<BindSpec<'a>> {
 	#[cfg(feature = "exp-destruct")]
 	{
 		if !p.at(SyntaxKind::IDENT) {
@@ -515,7 +540,7 @@ fn visibility(p: &mut Parser<'_>) -> Result<Visibility> {
 	}
 }
 
-fn field_name(p: &mut Parser<'_>) -> Result<FieldName> {
+fn field_name<'a>(p: &mut Parser<'a>) -> Result<FieldName<'a>> {
 	if p.at(SyntaxKind::IDENT) {
 		Ok(FieldName::Fixed(ident(p)?))
 	} else if is_string_token(p.peek()) {
@@ -524,13 +549,13 @@ fn field_name(p: &mut Parser<'_>) -> Result<FieldName> {
 		p.eat(T!['['])?;
 		let e = expr(p)?;
 		p.eat(T![']'])?;
-		Ok(FieldName::Dyn(e))
+		Ok(FieldName::Dyn(p.alloc(e)))
 	} else {
 		Err(p.error(format!("expected field name, got {}", p.current_desc())))
 	}
 }
 
-fn field(p: &mut Parser<'_>) -> Result<FieldMember> {
+fn field<'a>(p: &mut Parser<'a>) -> Result<FieldMember<'a>> {
 	let name = spanned(p, field_name)?;
 
 	if p.at(T!['(']) {
@@ -558,12 +583,12 @@ fn field(p: &mut Parser<'_>) -> Result<FieldMember> {
 	}
 }
 
-enum Member {
-	BindStmt(BindSpec),
-	AssertStmt(AssertStmt),
-	Field(FieldMember),
+enum Member<'a> {
+	BindStmt(BindSpec<'a>),
+	AssertStmt(AssertStmt<'a>),
+	Field(FieldMember<'a>),
 }
-fn member(p: &mut Parser<'_>) -> Result<Member> {
+fn member<'a>(p: &mut Parser<'a>) -> Result<Member<'a>> {
 	if p.at(T![local]) {
 		p.eat(T![local])?;
 		Ok(Member::BindStmt(bind(p)?))
@@ -574,7 +599,7 @@ fn member(p: &mut Parser<'_>) -> Result<Member> {
 	}
 }
 
-fn for_spec(p: &mut Parser<'_>) -> Result<CompSpec> {
+fn for_spec<'a>(p: &mut Parser<'a>) -> Result<CompSpec<'a>> {
 	p.eat(T![for])?;
 	#[cfg(feature = "exp-object-iteration")]
 	if p.at(T!['[']) && p.nth(1) == SyntaxKind::IDENT && p.nth(2) == T![']'] && p.nth(3) == T![:] {
@@ -598,8 +623,8 @@ fn for_spec(p: &mut Parser<'_>) -> Result<CompSpec> {
 	Ok(CompSpec::ForSpec(ForSpecData { destruct: d, over }))
 }
 
-fn compspecs(p: &mut Parser<'_>) -> Result<Vec<CompSpec>> {
-	let mut specs = Vec::new();
+fn compspecs<'a>(p: &mut Parser<'a>) -> Result<&'a [CompSpec<'a>]> {
+	let mut specs = p.vec();
 	specs.push(for_spec(p)?);
 	loop {
 		if p.at(T![for]) {
@@ -611,15 +636,15 @@ fn compspecs(p: &mut Parser<'_>) -> Result<Vec<CompSpec>> {
 			break;
 		}
 	}
-	Ok(specs)
+	Ok(specs.into_bump_slice())
 }
 
-fn objinside(p: &mut Parser<'_>) -> Result<ObjBody> {
+fn objinside<'a>(p: &mut Parser<'a>) -> Result<ObjBody<'a>> {
 	if p.at(T!['}']) {
 		return Ok(ObjBody::MemberList(ObjMembers {
-			locals: Vec::new(),
-			asserts: Vec::new(),
-			fields: Vec::new(),
+			locals: &[],
+			asserts: &[],
+			fields: &[],
 		}));
 	}
 
@@ -636,7 +661,7 @@ fn objinside(p: &mut Parser<'_>) -> Result<ObjBody> {
 
 	if p.at(T![for]) {
 		let specs = compspecs(p)?;
-		let mut locals = Vec::new();
+		let mut locals = p.vec();
 		let mut field_member = None;
 		for m in members {
 			match m {
@@ -654,17 +679,17 @@ fn objinside(p: &mut Parser<'_>) -> Result<ObjBody> {
 				}
 			}
 		}
+		let field =
+			field_member.ok_or_else(|| p.error("missing object comprehension field".into()))?;
 		Ok(ObjBody::ObjComp(ObjComp {
-			locals,
-			field: Box::new(
-				field_member.ok_or_else(|| p.error("missing object comprehension field".into()))?,
-			),
+			locals: locals.into_bump_slice(),
+			field: p.alloc(field),
 			compspecs: specs,
 		}))
 	} else {
-		let mut locals = Vec::new();
-		let mut asserts = Vec::new();
-		let mut fields = Vec::new();
+		let mut locals = p.vec();
+		let mut asserts = p.vec();
+		let mut fields = p.vec();
 		for m in members {
 			match m {
 				Member::Field(f) => fields.push(f),
@@ -673,15 +698,15 @@ fn objinside(p: &mut Parser<'_>) -> Result<ObjBody> {
 			}
 		}
 		Ok(ObjBody::MemberList(ObjMembers {
-			locals,
-			asserts,
-			fields,
+			locals: locals.into_bump_slice(),
+			asserts: asserts.into_bump_slice(),
+			fields: fields.into_bump_slice(),
 		}))
 	}
 }
 
 #[allow(clippy::too_many_lines)]
-fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
+fn expr_basic<'a>(p: &mut Parser<'a>) -> Result<Expr<'a>> {
 	match p.peek() {
 		T![self] => Ok(Expr::Identity(p.eat_any_spanned(), IdentityKind::This)),
 		T![super] => Ok(Expr::Identity(p.eat_any_spanned(), IdentityKind::Super)),
@@ -718,13 +743,13 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 			p.eat(T!['['])?;
 			if p.at(T![']']) {
 				p.eat(T![']'])?;
-				return Ok(Expr::Arr(Vec::new()));
+				return Ok(Expr::Arr(&[]));
 			}
 			let first = expr(p)?;
 			if p.at(T![for]) {
 				let specs = compspecs(p)?;
 				p.eat(T![']'])?;
-				Ok(Expr::ArrComp(Box::new(first), specs))
+				Ok(Expr::ArrComp(p.alloc(first), specs))
 			} else if p.at(T![,]) && {
 				let next = p.offset + 1;
 				next < p.lexemes.len() && p.lexemes[next].kind == T![for]
@@ -732,9 +757,10 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 				p.eat(T![,])?;
 				let specs = compspecs(p)?;
 				p.eat(T![']'])?;
-				Ok(Expr::ArrComp(Box::new(first), specs))
+				Ok(Expr::ArrComp(p.alloc(first), specs))
 			} else {
-				let mut elems = vec![first];
+				let mut elems = p.vec();
+				elems.push(first);
 				while p.try_eat(T![,]) {
 					if p.at(T![']']) {
 						break;
@@ -742,7 +768,7 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 					elems.push(expr(p)?);
 				}
 				p.eat(T![']'])?;
-				Ok(Expr::Arr(elems))
+				Ok(Expr::Arr(elems.into_bump_slice()))
 			}
 		}
 
@@ -750,12 +776,12 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 			p.eat(T!['{'])?;
 			let body = objinside(p)?;
 			p.eat(T!['}'])?;
-			Ok(Expr::Obj(body))
+			Ok(Expr::Obj(p.alloc(body)))
 		}
 
 		T![local] => {
 			p.eat(T![local])?;
-			let mut binds = Vec::new();
+			let mut binds = p.vec();
 			loop {
 				if p.at(T![;]) {
 					break;
@@ -767,10 +793,13 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 			}
 			p.eat(T![;])?;
 			let body = expr(p)?;
-			Ok(Expr::LocalExpr(binds, Box::new(body)))
+			Ok(Expr::LocalExpr(binds.into_bump_slice(), p.alloc(body)))
 		}
 
-		T![if] => Ok(Expr::IfElse(Box::new(if_else(p)?))),
+		T![if] => {
+			let e = if_else(p)?;
+			Ok(Expr::IfElse(p.alloc(e)))
+		}
 
 		T![function] => {
 			let span = p.eat_spanned(T![function])?;
@@ -778,20 +807,20 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 			let ps = params(p)?;
 			p.eat(T![')'])?;
 			let body = expr(p)?;
-			Ok(Expr::Function(span, ps, Box::new(body)))
+			Ok(Expr::Function(span, p.alloc(ps), p.alloc(body)))
 		}
 
 		T![assert] => {
 			let a = assert_stmt(p)?;
 			p.eat(T![;])?;
 			let rest = expr(p)?;
-			Ok(Expr::AssertExpr(Box::new(AssertExpr { assert: a, rest })))
+			Ok(Expr::AssertExpr(p.alloc(AssertExpr { assert: a, rest })))
 		}
 
 		T![error] => {
 			let span = spanned(p, |p| p.eat(T![error]))?;
 			let e = expr(p)?;
-			Ok(Expr::ErrorStmt(span.span, Box::new(e)))
+			Ok(Expr::ErrorStmt(span.span, p.alloc(e)))
 		}
 
 		T![importstr] => {
@@ -800,7 +829,7 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 				Ok(ImportKind::Str)
 			})?;
 			let path = expr(p)?;
-			Ok(Expr::Import(kind, Box::new(path)))
+			Ok(Expr::Import(kind, p.alloc(path)))
 		}
 
 		T![importbin] => {
@@ -809,7 +838,7 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 				Ok(ImportKind::Bin)
 			})?;
 			let path = expr(p)?;
-			Ok(Expr::Import(kind, Box::new(path)))
+			Ok(Expr::Import(kind, p.alloc(path)))
 		}
 
 		T![import] => {
@@ -818,12 +847,12 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 				Ok(ImportKind::Normal)
 			})?;
 			let path = expr(p)?;
-			Ok(Expr::Import(kind, Box::new(path)))
+			Ok(Expr::Import(kind, p.alloc(path)))
 		}
 
 		SyntaxKind::IDENT => {
 			let n = spanned(p, |p| {
-				let s: IStr = p.text().into();
+				let s = p.text();
 				p.eat_any();
 				Ok(s)
 			})?;
@@ -834,23 +863,27 @@ fn expr_basic(p: &mut Parser<'_>) -> Result<Expr> {
 	}
 }
 
-fn flush_index_parts(e: &mut Expr, parts: &mut Vec<IndexPart>) {
+fn flush_index_parts<'a>(
+	arena: &'a Bump,
+	e: &mut Expr<'a>,
+	parts: &mut BVec<'a, IndexPart<'a>>,
+) {
 	if parts.is_empty() {
 		return;
 	}
-	let old = std::mem::replace(e, Expr::Trivial(TrivialVal::Null));
+	let parts = std::mem::replace(parts, BVec::new_in(arena)).into_bump_slice();
 	*e = Expr::Index {
-		indexable: Box::new(old),
-		parts: std::mem::take(parts),
+		indexable: arena.alloc(*e),
+		parts,
 	};
 }
 
-fn expr_suffix(p: &mut Parser<'_>) -> Result<Expr> {
+fn expr_suffix<'a>(p: &mut Parser<'a>) -> Result<Expr<'a>> {
 	let mut e = expr_basic(p)?;
 	// Accumulate consecutive index parts (.field, [expr], ?.field, ?.[expr])
 	// into a single Expr::Index. This is critical for null-coalesce semantics:
 	// a?.b.c needs all parts in one Index so the evaluator can skip .c when .b is null.
-	let mut parts: Vec<IndexPart> = Vec::new();
+	let mut parts: BVec<'a, IndexPart<'a>> = p.vec();
 
 	loop {
 		#[cfg(feature = "exp-null-coaelse")]
@@ -896,18 +929,18 @@ fn expr_suffix(p: &mut Parser<'_>) -> Result<Expr> {
 
 			if p.at(T![:]) {
 				// Slice: flush index parts first, then handle slice
-				flush_index_parts(&mut e, &mut parts);
+				flush_index_parts(p.arena, &mut e, &mut parts);
 				let slice = slice_desc(p, None)?;
 				p.eat(T![']'])?;
-				e = Expr::Slice(Box::new(Slice { value: e, slice }));
+				e = Expr::Slice(p.alloc(Slice { value: e, slice }));
 			} else {
 				let idx = spanned(p, expr)?;
 				if p.at(T![:]) {
 					// Slice with start: flush index parts first
-					flush_index_parts(&mut e, &mut parts);
+					flush_index_parts(p.arena, &mut e, &mut parts);
 					let slice = slice_desc(p, Some(idx))?;
 					p.eat(T![']'])?;
-					e = Expr::Slice(Box::new(Slice { value: e, slice }));
+					e = Expr::Slice(p.alloc(Slice { value: e, slice }));
 				} else {
 					// Bracket index: add to parts
 					p.eat(T![']'])?;
@@ -920,7 +953,7 @@ fn expr_suffix(p: &mut Parser<'_>) -> Result<Expr> {
 				}
 			}
 		} else if p.at(T!['(']) {
-			flush_index_parts(&mut e, &mut parts);
+			flush_index_parts(p.arena, &mut e, &mut parts);
 			let args_spanned = spanned(p, |p| {
 				p.eat(T!['('])?;
 				let a = args(p)?;
@@ -928,19 +961,19 @@ fn expr_suffix(p: &mut Parser<'_>) -> Result<Expr> {
 				Ok(a)
 			})?;
 			let tailstrict = p.try_eat(T![tailstrict]);
-			e = Expr::Apply(Box::new(e), args_spanned, tailstrict);
+			e = Expr::Apply(p.alloc(e), p.alloc(args_spanned), tailstrict);
 		} else if p.at(T!['{']) {
-			flush_index_parts(&mut e, &mut parts);
+			flush_index_parts(p.arena, &mut e, &mut parts);
 			p.eat(T!['{'])?;
 			let body = objinside(p)?;
 			p.eat(T!['}'])?;
-			e = Expr::ObjExtend(Box::new(e), body);
+			e = Expr::ObjExtend(p.alloc(e), p.alloc(body));
 		} else {
 			break;
 		}
 	}
 
-	flush_index_parts(&mut e, &mut parts);
+	flush_index_parts(p.arena, &mut e, &mut parts);
 	Ok(e)
 }
 
@@ -1008,12 +1041,12 @@ fn binary_op(p: &Parser<'_>) -> Option<BinaryOpType> {
 	}
 }
 
-fn expr_bp(p: &mut Parser<'_>, min_bp: u8) -> Result<Expr> {
+fn expr_bp<'a>(p: &mut Parser<'a>, min_bp: u8) -> Result<Expr<'a>> {
 	let mut lhs = if let Some(op) = unary_op(p.peek()) {
 		p.eat_any();
 		let rbp = prefix_binding_power(op);
 		let rhs = expr_bp(p, rbp)?;
-		Expr::UnaryOp(op, Box::new(rhs))
+		Expr::UnaryOp(op, p.alloc(rhs))
 	} else {
 		expr_suffix(p)?
 	};
@@ -1034,23 +1067,23 @@ fn expr_bp(p: &mut Parser<'_>, min_bp: u8) -> Result<Expr> {
 
 		p.eat_any();
 		let rhs = expr_bp(p, rbp)?;
-		lhs = Expr::BinaryOp(Box::new(BinaryOp { lhs, op, rhs }));
+		lhs = Expr::BinaryOp(p.alloc(BinaryOp { lhs, op, rhs }));
 	}
 
 	Ok(lhs)
 }
 
-fn expr(p: &mut Parser<'_>) -> Result<Expr> {
+fn expr<'a>(p: &mut Parser<'a>) -> Result<Expr<'a>> {
 	expr_bp(p, 0)
 }
 
-pub fn parse(str: &str, settings: &ParserSettings) -> Result<Expr> {
-	let mut p = Parser::new(str, settings.source.clone());
+pub fn parse<'a>(str: &'a str, arena: &'a Bump) -> Result<Expr<'a>> {
+	let mut p = Parser::new(str, arena);
 	for lexeme in &p.lexemes {
 		if let Some(desc) = lexeme.kind.error_description() {
 			return Err(ParseError {
 				message: desc.to_owned(),
-				location: Span(p.source.clone(), lexeme.range.0, lexeme.range.1),
+				location: Span(lexeme.range.0, lexeme.range.1),
 			});
 		}
 	}
@@ -1061,14 +1094,6 @@ pub fn parse(str: &str, settings: &ParserSettings) -> Result<Expr> {
 	Ok(e)
 }
 
-pub fn string_to_expr(s: IStr, settings: &ParserSettings) -> Spanned<Expr> {
-	let len = u32::try_from(s.len()).expect("code size is limited by 4gb");
-
-	Spanned::new(
-		Expr::Trivial(TrivialVal::Str(s)),
-		Span(settings.source.clone(), 0, len),
-	)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1076,102 +1101,102 @@ mod tests {
 
 	use super::*;
 
-	fn parse_str(input: &str) -> Expr {
-		let source = Source::new_virtual("<test>".into(), input.into());
-		let settings = ParserSettings { source };
-		parse(input, &settings).unwrap()
+	fn parse_str(input: &str) -> String {
+		let arena = Bump::new();
+		let v = parse(input, &arena).unwrap();
+		format!("{v:#?}")
 	}
 
 	#[test]
 	#[cfg(not(feature = "exp-null-coaelse"))]
 	fn basic_test() {
 		let v = parse_str("assert true[false] : false ; true");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn literals() {
 		let v = parse_str("[null, true, false, self, super, $]");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn basic_math() {
 		let v = parse_str("2+2*2");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn underscore_numbers() {
 		let v = parse_str("[1_000, 1_000.000_1, 1_0e1_0]");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn strings() {
 		let v = parse_str(r#"["hello", 'world', @"raw""str", @'raw''str']"#);
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn object() {
 		let v = parse_str("{a: 1, b:: 2, c::: 3}");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn function_and_call() {
 		let v = parse_str("local f(x, y=1) = x + y; f(2, y=3)");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn if_then_else() {
 		let v = parse_str("if true then 1 else 2");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn imports() {
 		let v = parse_str(r#"[import "a", importstr "b", importbin "c"]"#);
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn array_comp() {
 		let v = parse_str("[x for x in arr]");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	#[cfg(not(feature = "exp-null-coaelse"))]
 	fn index_and_suffix() {
 		let v = parse_str("std.test(2).field[0]");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn obj_extend() {
 		let v = parse_str("{} { x: 1 }");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn unary_ops() {
 		let v = parse_str("!a && !b");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn error_expr() {
 		let v = parse_str("error \"bad\"");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
 	fn slice() {
 		let v = parse_str("[a[1:], a[1::], a[:1:], a[::1]]");
-		assert_snapshot!(format!("{v:#?}"));
+		assert_snapshot!(v);
 	}
 
 	#[test]
@@ -1180,13 +1205,11 @@ mod tests {
 		use std::fs;
 
 		use insta::glob;
-		use jrsonnet_ir::{IStr, Source};
 
-		glob!("../../jrsonnet-peg-parser/src", "tests/*.jsonnet", |path| {
+		glob!("tests/*.jsonnet", |path| {
 			let input = fs::read_to_string(path).expect("read test file");
-			let source = Source::new_virtual("<test>".into(), IStr::empty());
-			let settings = ParserSettings { source };
-			let v = parse(&input, &settings).unwrap();
+			let arena = Bump::new();
+			let v = parse(&input, &arena).unwrap();
 			let v = format!("{v:#?}");
 			assert_snapshot!(v);
 		});

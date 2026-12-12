@@ -18,8 +18,7 @@ exp-null-coaelse = []
 exp-object-iteration = []
 
 [dependencies]
-jrsonnet-interner.workspace = true
-jrsonnet-gcmodule.workspace = true
+jrsonnet-gc.workspace = true
 
 static_assertions.workspace = true
 

@@ -1,0 +1,38 @@
+error[E0277]: `Text` may be moved by the gc
+ --> tests/ui/proj_moving_owner.rs:9:21
+  |
+9 |         let p = Proj::new(text).project(|t| t.0.as_str());
+  |                 --------- ^^^^ unsatisfied trait bound
+  |                 |
+  |                 required by a bound introduced by this call
+  |
+help: the trait `NonMoving` is not implemented for `Text`
+ --> tests/ui/proj_moving_owner.rs:4:1
+  |
+4 | struct Text(String);
+  | ^^^^^^^^^^^
+  = note: declare it `#[gc(non_moving)]` to hand out pinned references
+note: required by a bound in `Proj::<'s, T, T>::new`
+ --> src/proj.rs
+  |
+  | impl<'s, T: ?Sized + NonMoving + NoGc> Proj<'s, T, T> {
+  |                      ^^^^^^^^^ required by this bound in `Proj::<'s, T, T>::new`
+  |     pub fn new(owner: Local<'s, T>) -> Self {
+  |
+
+error[E0599]: the method `project` exists for struct `Proj<'_, Text, Text>`, but its trait bounds were not satisfied
+ --> tests/ui/proj_moving_owner.rs:9:27
+  |
+4 | struct Text(String);
+  | ----------- doesn't satisfy `Text: NonMoving`
+...
+9 |         let p = Proj::new(text).project(|t| t.0.as_str());
+  |                                 ^^^^^^^ method cannot be called on `Proj<'_, Text, Text>` due to unsatisfied trait bounds
+  |
+  = note: the following trait bounds were not satisfied:
+          `Text: NonMoving`
+note: the trait `NonMoving` must be implemented
+ --> src/trace.rs
+  |
+  | pub unsafe trait NonMoving: crate::GcPointee {}
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

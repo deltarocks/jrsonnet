@@ -1,0 +1,13 @@
+error[E0716]: temporary value dropped while borrowed
+  --> tests/ui/rooted_outlives_scope.rs:13:3
+   |
+13 |         scope!(let s, &mut heap);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+14 |         v = ValRooted::Boxed(s.alloc(1.0f64));
+15 |     }
+   |     - temporary value is freed at the end of this statement
+16 |     let _ = v;
+   |             - borrow later used here
+   |
+   = note: consider using a `let` binding to create a longer lived value
+   = note: this error originates in the macro `scope` (in Nightly builds, run with -Z macro-backtrace for more info)

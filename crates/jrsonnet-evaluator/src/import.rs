@@ -8,16 +8,14 @@ use std::{
 };
 
 use fs::File;
-use jrsonnet_gcmodule::Acyclic;
-use jrsonnet_ir::{
-	IStr, SourceDefaultIgnoreJpath, SourceDirectory, SourceFifo, SourceFile, SourcePath,
-};
+use jrsonnet_gc::IStr;
+use jrsonnet_ir::{SourceDefaultIgnoreJpath, SourceDirectory, SourceFifo, SourceFile, SourcePath};
 
 use crate::{
 	bail,
 	error::{ErrorKind::*, Result},
 };
-#[derive(Clone, Debug, Acyclic, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum ResolvePathOwned {
 	Str(String),
 	Path(PathBuf),
@@ -92,7 +90,7 @@ impl AsPathLike for ResolvePathOwned {
 }
 
 /// Implements file resolution logic for `import` and `importStr`
-pub trait ImportResolver: Acyclic + Any {
+pub trait ImportResolver: Any {
 	/// Resolves file path, e.g. `(/home/user/manifests, b.libjsonnet)` can correspond
 	/// both to `/home/user/manifests/b.libjsonnet` and to `/home/user/${vendor}/b.libjsonnet`
 	/// where `${vendor}` is a library path.
@@ -113,7 +111,6 @@ pub trait ImportResolver: Acyclic + Any {
 }
 
 /// Dummy resolver, can't resolve/load any file
-#[derive(Acyclic)]
 pub struct DummyImportResolver;
 impl ImportResolver for DummyImportResolver {
 	fn load_file_contents(&self, _resolved: &SourcePath) -> Result<Vec<u8>> {
@@ -128,7 +125,7 @@ impl Default for Box<dyn ImportResolver> {
 }
 
 /// File resolver, can load file from both FS and library paths
-#[derive(Default, Acyclic)]
+#[derive(Default)]
 pub struct FileImportResolver {
 	/// Library directories to search for file.
 	/// Referred to as `jpath` in original jsonnet implementation.
@@ -163,7 +160,7 @@ fn check_path(path: &Path) -> Result<Option<SourcePath>> {
 	{
 		use std::os::unix::fs::FileTypeExt;
 
-		use jrsonnet_interner::IBytes;
+		use jrsonnet_gc::IBytes;
 
 		let ty = meta.file_type();
 

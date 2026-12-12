@@ -1,13 +1,12 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1184
 expression: v
-input_file: crates/jrsonnet-peg-parser/src/tests/imports.jsonnet
+input_file: crates/jrsonnet-ir-parser/src/tests/imports.jsonnet
 ---
 Arr(
     [
         Import(
-            Normal from virtual:<test>:2-8,
+            Normal from 2-8,
             Trivial(
                 Str(
                     "hello",
@@ -15,7 +14,7 @@ Arr(
             ),
         ),
         Import(
-            Str from virtual:<test>:18-27,
+            Str from 18-27,
             Trivial(
                 Str(
                     "garnish.txt",
@@ -23,7 +22,7 @@ Arr(
             ),
         ),
         Import(
-            Bin from virtual:<test>:43-52,
+            Bin from 43-52,
             Trivial(
                 Str(
                     "garnish.bin",

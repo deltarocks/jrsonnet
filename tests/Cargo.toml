@@ -5,7 +5,6 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["ir-parser"]
 experimental = [
   "exp-destruct",
   "exp-null-coaelse",
@@ -13,8 +12,9 @@ experimental = [
   "exp-bigint",
   "exp-regex",
 ]
-ir-parser = ["jrsonnet-evaluator/ir-parser"]
-peg-parser = ["jrsonnet-evaluator/peg-parser"]
+gc-stress = ["jrsonnet-evaluator/gc-stress"]
+gc-move-stress = ["gc-stress", "jrsonnet-evaluator/gc-move-stress"]
+mmtk = ["jrsonnet-evaluator/mmtk"]
 exp-destruct = ["jrsonnet-evaluator/exp-destruct"]
 exp-null-coaelse = ["jrsonnet-evaluator/exp-null-coaelse"]
 exp-preserve-order = ["jrsonnet-stdlib/exp-preserve-order"]
@@ -26,7 +26,7 @@ workspace = true
 
 [dependencies]
 jrsonnet-evaluator.workspace = true
-jrsonnet-gcmodule.workspace = true
+jrsonnet-gc.workspace = true
 jrsonnet-stdlib.workspace = true
 mimalloc.workspace = true
 rstest.workspace = true

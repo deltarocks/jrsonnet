@@ -4,7 +4,7 @@
 
 use std::{ffi::CStr, os::raw::c_char};
 
-use jrsonnet_evaluator::{Thunk, Val};
+use jrsonnet_evaluator::Val;
 
 use crate::VM;
 
@@ -17,15 +17,7 @@ use crate::VM;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jsonnet_json_array_append(_vm: &VM, arr: &mut Val, val: &Val) {
 	match arr {
-		Val::Arr(old) => {
-			let mut new = Vec::new();
-			for item in old.iter_lazy() {
-				new.push(item);
-			}
-
-			new.push(Thunk::evaluated(val.clone()));
-			*arr = Val::arr(new);
-		}
+		Val::Arr(old) => old.push(val.clone()),
 		_ => panic!("should receive array"),
 	}
 }
@@ -47,7 +39,7 @@ pub unsafe extern "C" fn jsonnet_json_object_append(
 ) {
 	match obj {
 		Val::Obj(old) => old
-			.extend_field(unsafe { CStr::from_ptr(name).to_str().unwrap().into() })
+			.extend_field(unsafe { CStr::from_ptr(name).to_str().unwrap() })
 			.value(val.clone()),
 		_ => panic!("should receive object"),
 	}

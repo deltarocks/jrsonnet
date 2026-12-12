@@ -1,0 +1,36 @@
+error[E0499]: cannot borrow value as mutable more than once at a time
+  --> tests/ui/leaked_child_local.rs:11:15
+   |
+ 8 |         scope!(let c, s);
+   |         ---------------- first mutable borrow occurs here
+...
+11 |     let _other = s.alloc(2u32);
+   |                  ^ second mutable borrow occurs here
+12 |     assert_eq!(*leak.unwrap(), 1);
+   |                 ---- first borrow later used here
+
+error[E0716]: temporary value dropped while borrowed
+  --> tests/ui/leaked_child_local.rs:8:3
+   |
+ 8 |         scope!(let c, s);
+   |         ^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+ 9 |         leak = Some(c.alloc(1u32));
+10 |     }
+   |     - temporary value is freed at the end of this statement
+11 |     let _other = s.alloc(2u32);
+12 |     assert_eq!(*leak.unwrap(), 1);
+   |                 ---- borrow later used here
+   |
+   = note: consider using a `let` binding to create a longer lived value
+   = note: this error originates in the macro `scope` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+warning: value assigned to `leak` is never read
+ --> tests/ui/leaked_child_local.rs:6:17
+  |
+6 |     let mut leak = None;
+  |                    ^^^^ this value is reassigned later and never used
+...
+9 |         leak = Some(c.alloc(1u32));
+  |         -------------------------- `leak` is overwritten here before the previous value is read
+  |
+  = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default

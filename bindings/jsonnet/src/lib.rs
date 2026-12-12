@@ -21,7 +21,7 @@ use std::{
 };
 
 use jrsonnet_evaluator::{
-	AsPathLike, FileImportResolver, IStr, ImportResolver, Result, State, Val, apply_tla, bail,
+	AsPathLike, FileImportResolver, ImportResolver, Result, State, Val, apply_tla, bail,
 	gc::WithCapacityExt as _,
 	manifest::{JsonFormat, ManifestFormat, ToStringFormat},
 	rustc_hash::FxHashMap,
@@ -29,7 +29,7 @@ use jrsonnet_evaluator::{
 	tla::TlaArg,
 	trace::{CompactFormat, PathResolver, TraceFormat},
 };
-use jrsonnet_gcmodule::Acyclic;
+use jrsonnet_gc::IStr;
 use jrsonnet_ir::SourcePath;
 use jrsonnet_stdlib::ContextInitializer;
 
@@ -75,7 +75,6 @@ unsafe fn unparse_path(input: &Path) -> CString {
 	}
 }
 
-#[derive(Acyclic)]
 struct VMImportResolver {
 	inner: RefCell<Rc<dyn ImportResolver>>,
 }
@@ -250,6 +249,7 @@ pub unsafe extern "C" fn jsonnet_evaluate_file(
 	error: &mut c_int,
 ) -> *const c_char {
 	let filename = unsafe { parse_path(CStr::from_ptr(filename)) };
+	let _state = vm.state.enter_nested();
 	match vm
 		.state
 		.import(filename)
@@ -285,6 +285,7 @@ pub unsafe extern "C" fn jsonnet_evaluate_snippet(
 ) -> *const c_char {
 	let filename = unsafe { CStr::from_ptr(filename) };
 	let snippet = unsafe { CStr::from_ptr(snippet) };
+	let _state = vm.state.enter_nested();
 	match vm
 		.state
 		.evaluate_snippet(filename.to_str().unwrap(), snippet.to_str().unwrap())
@@ -349,6 +350,7 @@ pub unsafe extern "C" fn jsonnet_evaluate_file_multi(
 	error: &mut c_int,
 ) -> *const c_char {
 	let filename = unsafe { parse_path(CStr::from_ptr(filename)) };
+	let _state = vm.state.enter_nested();
 	match vm
 		.state
 		.import(filename)
@@ -378,6 +380,7 @@ pub unsafe extern "C" fn jsonnet_evaluate_snippet_multi(
 ) -> *const c_char {
 	let filename = unsafe { CStr::from_ptr(filename) };
 	let snippet = unsafe { CStr::from_ptr(snippet) };
+	let _state = vm.state.enter_nested();
 	match vm
 		.state
 		.evaluate_snippet(filename.to_str().unwrap(), snippet.to_str().unwrap())
@@ -434,6 +437,7 @@ pub unsafe extern "C" fn jsonnet_evaluate_file_stream(
 	error: &mut c_int,
 ) -> *const c_char {
 	let filename = unsafe { parse_path(CStr::from_ptr(filename)) };
+	let _state = vm.state.enter_nested();
 	match vm
 		.state
 		.import(filename)
@@ -463,6 +467,7 @@ pub unsafe extern "C" fn jsonnet_evaluate_snippet_stream(
 ) -> *const c_char {
 	let filename = unsafe { CStr::from_ptr(filename) };
 	let snippet = unsafe { CStr::from_ptr(snippet) };
+	let _state = vm.state.enter_nested();
 	match vm
 		.state
 		.evaluate_snippet(filename.to_str().unwrap(), snippet.to_str().unwrap())

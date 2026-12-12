@@ -1,0 +1,10 @@
+error[E0507]: cannot move out of dereference of `Local<'_, Holder>`
+  --> tests/ui/member_move_out.rs:13:28
+   |
+13 |     let stolen: Member<u32> = h.m;
+   |                               ^^^ move occurs because value has type `jrsonnet_gc::Member<u32>`, which does not implement the `Copy` trait
+   |
+help: consider borrowing here
+   |
+13 |     let stolen: Member<u32> = &h.m;
+   |                               +

@@ -1,8 +1,8 @@
-use std::{any::Any, cell::RefCell, future::Future, rc::Rc};
+use std::{any::Any, cell::RefCell, future::Future};
 
-use jrsonnet_gcmodule::Acyclic;
-use jrsonnet_ir::{IStr, Source, SourcePath, visit::Visitor};
-use rustc_hash::FxHashMap;
+use bumpalo::Bump;
+use jrsonnet_ir::{Source, SourcePath, visit::Visitor};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{AsPathLike, FileData, ImportResolver, ResolvePathOwned, Result, State};
 
@@ -12,8 +12,8 @@ pub struct Import {
 }
 
 pub struct FoundImports(Vec<Import>);
-impl Visitor for FoundImports {
-	fn visit_import(&mut self, expression: bool, value: IStr) {
+impl Visitor<'_> for FoundImports {
+	fn visit_import(&mut self, expression: bool, value: &str) {
 		self.0.push(Import {
 			path: ResolvePathOwned::Str(value.to_string()),
 			expression,
@@ -52,7 +52,7 @@ pub trait AsyncImportResolver {
 	) -> impl Future<Output = Result<Vec<u8>, Self::Error>>;
 }
 
-#[derive(Acyclic, Default)]
+#[derive(Default)]
 pub struct ResolvedImportResolver {
 	resolved: RefCell<FxHashMap<(SourcePath, ResolvePathOwned), (SourcePath, bool)>>,
 }
@@ -106,6 +106,7 @@ where
 		path: entry.clone(),
 		parse: true,
 	}];
+	let mut scanned = FxHashSet::default();
 	while let Some(job) = queue.pop() {
 		match job {
 			Job::LoadFile { path, parse } => {
@@ -120,18 +121,19 @@ where
 				}
 			}
 			Job::ParseFile(path) => {
-				if let Some(file) = s.0.file_cache.borrow_mut().get_mut(&path)
-					&& file.parsed.is_none()
+				if !scanned.contains(&path)
+					&& let Some(file) = s.0.file_cache.borrow_mut().get_mut(&path)
 				{
 					let Some(code) = file.get_string() else {
 						continue;
 					};
+					scanned.insert(path.clone());
 					let source = Source::new(path.clone(), code.clone());
+					let arena = Bump::new();
 					// If failed - then skip import
-					file.parsed = crate::parse_jsonnet(&code, source).map(Rc::new).ok();
-					if let Some(parsed) = &file.parsed {
+					if let Ok(parsed) = crate::parse_jsonnet(&code, &source, &arena) {
 						let mut imports = FoundImports(vec![]);
-						imports.visit_expr(parsed);
+						imports.visit_expr(&parsed);
 						for import in imports.0 {
 							queue.push(Job::ResolveImport {
 								from: path.clone(),

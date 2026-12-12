@@ -1,13 +1,18 @@
 use std::{mem, num::NonZeroUsize};
 
-use rowan::{GreenNodeBuilder, Language, TextRange, TextSize};
+use rowan::{GreenNode, GreenNodeBuilder, Language, TextRange, TextSize};
 
 use crate::{
-	AstToken, JsonnetLanguage, SyntaxKind,
+	AstToken, JsonnetLanguage, SyntaxKind, SyntaxNode,
 	lex::Lexeme,
 	nodes::Trivia,
-	parser::{LocatedSyntaxError, Parse, SyntaxError},
+	syntax_error::{LocatedSyntaxError, SyntaxError},
 };
+
+pub struct Parse {
+	pub green_node: GreenNode,
+	pub errors: Vec<LocatedSyntaxError>,
+}
 
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -201,5 +206,11 @@ impl<'i> Sink<'i> {
 
 			self.token(lexeme.kind);
 		}
+	}
+}
+
+impl Parse {
+	pub fn syntax(&self) -> SyntaxNode {
+		SyntaxNode::new_root(self.green_node.clone())
 	}
 }

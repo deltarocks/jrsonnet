@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
 use jrsonnet_evaluator::{
-	Either, IStr, Val, bail,
+	Either, LocalVal, bail,
 	error::Result,
 	function::builtin,
 	typed::{Codepoint, Either2, FromUntyped, M1},
-	val::{ArrValue, IndexableVal},
+	val::{IndexableVal, LocalArr},
 };
+use jrsonnet_gc::{IStr, Scope, scope};
 
 #[builtin]
 pub const fn builtin_codepoint(str: char) -> u32 {
@@ -14,8 +15,12 @@ pub const fn builtin_codepoint(str: char) -> u32 {
 }
 
 #[builtin]
-pub fn builtin_substr(str: IStr, from: usize, len: usize) -> String {
-	str.chars().skip(from).take(len).collect()
+pub fn builtin_substr(
+	str: jrsonnet_evaluator::val::StrValue<'_>,
+	from: usize,
+	len: usize,
+) -> String {
+	str.cow_str().chars().skip(from).take(len).collect()
 }
 
 #[builtin]
@@ -56,37 +61,52 @@ pub fn builtin_equals_ignore_case(str1: String, str2: String) -> bool {
 }
 
 #[builtin]
-pub fn builtin_splitlimit(str: IStr, c: IStr, maxsplits: Either![usize, M1]) -> ArrValue {
+pub fn builtin_splitlimit<'s>(
+	s: &mut Scope<'s>,
+	str: IStr,
+	c: IStr,
+	maxsplits: Either![usize, M1],
+) -> LocalArr<'s> {
 	use Either2::*;
-	match maxsplits {
-		A(n) => str.splitn(n + 1, &c as &str).map(Val::string).collect(),
-		B(_) => str.split(&c as &str).map(Val::string).collect(),
-	}
+	let parts = match maxsplits {
+		A(n) => str
+			.splitn(n + 1, &c as &str)
+			.map(LocalVal::string)
+			.collect(),
+		B(_) => str.split(&c as &str).map(LocalVal::string).collect(),
+	};
+	LocalArr::eager(s, parts)
 }
 
 #[builtin]
-pub fn builtin_splitlimitr(str: IStr, c: IStr, maxsplits: Either![usize, M1]) -> ArrValue {
+pub fn builtin_splitlimitr<'s>(
+	s: &mut Scope<'s>,
+	str: IStr,
+	c: IStr,
+	maxsplits: Either![usize, M1],
+) -> LocalArr<'s> {
 	use Either2::*;
-	match maxsplits {
+	let parts = match maxsplits {
 		A(n) =>
 		// rsplitn does not implement DoubleEndedIterator so collect into
 		// a temporary vec
 		{
 			str.rsplitn(n + 1, &c as &str)
-				.map(Val::string)
+				.map(LocalVal::string)
 				.collect::<Vec<_>>()
 				.into_iter()
 				.rev()
 				.collect()
 		}
-		B(_) => str.split(&c as &str).map(Val::string).collect(),
-	}
+		B(_) => str.split(&c as &str).map(LocalVal::string).collect(),
+	};
+	LocalArr::eager(s, parts)
 }
 
 #[builtin]
-pub fn builtin_split(str: IStr, c: IStr) -> ArrValue {
+pub fn builtin_split<'s>(s: &mut Scope<'s>, str: IStr, c: IStr) -> LocalArr<'s> {
 	use Either2::*;
-	builtin_splitlimit(str, c, B(M1))
+	builtin_splitlimit(s, str, c, B(M1))
 }
 
 #[builtin]
@@ -100,9 +120,9 @@ pub fn builtin_ascii_lower(str: IStr) -> String {
 }
 
 #[builtin]
-pub fn builtin_find_substr(pat: IStr, str: IStr) -> ArrValue {
+pub fn builtin_find_substr<'s>(s: &mut Scope<'s>, pat: IStr, str: IStr) -> LocalArr<'s> {
 	if pat.is_empty() || str.is_empty() || pat.len() > str.len() {
-		return ArrValue::empty();
+		return LocalArr::empty(s);
 	}
 
 	let str = str.as_str();
@@ -111,19 +131,19 @@ pub fn builtin_find_substr(pat: IStr, str: IStr) -> ArrValue {
 
 	let max_pos = str.len() - pat.len();
 
-	let mut out: Vec<Val> = Vec::new();
+	let mut out: Vec<LocalVal<'s>> = Vec::new();
 	for (ch_idx, (i, _)) in str
 		.char_indices()
 		.take_while(|(i, _)| i <= &max_pos)
 		.enumerate()
 	{
 		if &strb[i..i + pat.len()] == pat {
-			out.push(Val::Num(
+			out.push(LocalVal::Num(
 				ch_idx.try_into().expect("unrealisticly long string"),
 			));
 		}
 	}
-	out.into()
+	LocalArr::eager(s, out)
 }
 
 #[builtin]
@@ -201,53 +221,63 @@ fn parse_nat<const BASE: u32>(raw: &str) -> Result<f64> {
 
 #[cfg(feature = "exp-bigint")]
 #[builtin]
-pub fn builtin_bigint(v: Either![f64, IStr]) -> Result<Val> {
+pub fn builtin_bigint<'s>(s: &mut Scope<'s>, v: Either![f64, IStr]) -> Result<LocalVal<'s>> {
 	use Either2::*;
-	use jrsonnet_evaluator::error;
-	Ok(match v {
-		A(a) => Val::BigInt(Box::new(
-			a.to_string()
-				.parse()
-				.map_err(|e| error!("number is not convertible to bigint: {e}"))?,
-		)),
-		B(b) => Val::BigInt(Box::new(
-			b.as_str().parse().map_err(|e| error!("bad bigint: {e}"))?,
-		)),
-	})
+	use jrsonnet_evaluator::{error, val::BigIntBox};
+	let n = match v {
+		A(a) => a
+			.to_string()
+			.parse()
+			.map_err(|e| error!("number is not convertible to bigint: {e}"))?,
+		B(b) => b.as_str().parse().map_err(|e| error!("bad bigint: {e}"))?,
+	};
+	Ok(LocalVal::BigInt(s.alloc(BigIntBox(n))))
 }
 
 #[builtin]
-pub fn builtin_string_chars(str: IStr) -> ArrValue {
-	str.chars().collect()
+pub fn builtin_string_chars<'s>(s: &mut Scope<'s>, str: IStr) -> LocalArr<'s> {
+	LocalArr::chars(s, str.chars())
 }
 
 #[builtin]
-pub fn builtin_lstrip_chars(str: IStr, chars: IndexableVal) -> Result<IStr> {
+pub fn builtin_lstrip_chars<'s>(
+	s: &mut Scope<'s>,
+	str: IStr,
+	chars: IndexableVal<'s>,
+) -> Result<IStr> {
 	if str.is_empty() || chars.is_empty() {
 		return Ok(str);
 	}
 
-	let pattern = new_trim_pattern(chars)?;
+	let pattern = new_trim_pattern(s, chars)?;
 	Ok(str.as_str().trim_start_matches(pattern).into())
 }
 
 #[builtin]
-pub fn builtin_rstrip_chars(str: IStr, chars: IndexableVal) -> Result<IStr> {
+pub fn builtin_rstrip_chars<'s>(
+	s: &mut Scope<'s>,
+	str: IStr,
+	chars: IndexableVal<'s>,
+) -> Result<IStr> {
 	if str.is_empty() || chars.is_empty() {
 		return Ok(str);
 	}
 
-	let pattern = new_trim_pattern(chars)?;
+	let pattern = new_trim_pattern(s, chars)?;
 	Ok(str.as_str().trim_end_matches(pattern).into())
 }
 
 #[builtin]
-pub fn builtin_strip_chars(str: IStr, chars: IndexableVal) -> Result<IStr> {
+pub fn builtin_strip_chars<'s>(
+	s: &mut Scope<'s>,
+	str: IStr,
+	chars: IndexableVal<'s>,
+) -> Result<IStr> {
 	if str.is_empty() || chars.is_empty() {
 		return Ok(str);
 	}
 
-	let pattern = new_trim_pattern(chars)?;
+	let pattern = new_trim_pattern(s, chars)?;
 	Ok(str.as_str().trim_matches(pattern).into())
 }
 
@@ -264,13 +294,23 @@ pub fn builtin_trim(str: IStr) -> String {
 	str.as_str().trim_matches(filter).to_string()
 }
 
-fn new_trim_pattern(chars: IndexableVal) -> Result<impl Fn(char) -> bool> {
+fn new_trim_pattern<'s>(
+	s: &mut Scope<'s>,
+	chars: IndexableVal<'s>,
+) -> Result<impl Fn(char) -> bool + use<'s>> {
 	let chars: BTreeSet<char> = match chars {
 		IndexableVal::Str(chars) => chars.chars().collect(),
-		IndexableVal::Arr(chars) => chars
-			.iter()
-			.filter_map(|it| it.map(|it| char::from_untyped(it).ok()).transpose())
-			.collect::<Result<_, _>>()?,
+		IndexableVal::Arr(chars) => {
+			let mut out = BTreeSet::new();
+			for i in 0..chars.len32() {
+				scope!(let c, s);
+				let it = chars.get32(c, i)?.expect("in bounds");
+				if let Ok(ch) = char::from_untyped(c, it) {
+					out.insert(ch);
+				}
+			}
+			out
+		}
 	};
 
 	Ok(move |char| chars.contains(&char))

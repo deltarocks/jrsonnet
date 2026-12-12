@@ -1,9 +1,10 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jrsonnet_evaluator::{
-	IBytes, IStr, Result, bail, error,
+	Result, bail, error,
 	function::builtin,
 	typed::{Either, Either2},
 };
+use jrsonnet_gc::{IBytes, IStr};
 
 #[builtin]
 pub fn builtin_encode_utf8(str: IStr) -> IBytes {

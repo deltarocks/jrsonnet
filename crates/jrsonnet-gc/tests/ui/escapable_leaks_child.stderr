@@ -1,0 +1,25 @@
+error[E0716]: temporary value dropped while borrowed
+  --> tests/ui/escapable_leaks_child.rs:7:4
+   |
+ 7 |             scope!(let c, s, escapable);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^ creates a temporary value which is freed while still in use
+...
+11 |         };
+   |         - temporary value is freed at the end of this statement
+...
+14 |         assert_eq!(*leak.unwrap(), 2);
+   |                     ---- borrow later used here
+   |
+   = note: consider using a `let` binding to create a longer lived value
+   = note: this error originates in the macro `scope` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+warning: value assigned to `leak` is never read
+ --> tests/ui/escapable_leaks_child.rs:5:18
+  |
+5 |         let mut leak = None;
+  |                        ^^^^ this value is reassigned later and never used
+...
+8 |             leak = Some(c.alloc(2u32));
+  |             -------------------------- `leak` is overwritten here before the previous value is read
+  |
+  = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default

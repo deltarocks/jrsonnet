@@ -1,0 +1,24 @@
+error[E0277]: `jrsonnet_gc::Member<u32>` may hold gc pointers, but is used where it won't be traced
+ --> tests/ui/leaf_member.rs:4:10
+  |
+4 | struct L(Member<u32>);
+  |          ^^^^^^^^^^^ the trait `NoGc` is not implemented for `jrsonnet_gc::Member<u32>`
+  |
+  = note: contents of `Rc`, `Arc`, `RefCell`, `Cell` and `OnceCell`, set elements, map keys, and `#[gc(leaf)]` or `#[derive(Leaf)]` fields are not traced
+  = note: use `GcCell`, `GcOnceCell`, `GcCellVec` or `GcCellMap` for traced containers, and `#[derive(Leaf)]` for plain data
+  = help: the following other types implement trait `NoGc`:
+            ()
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+            (A, B, C, D, E, F, G, H)
+          and $N others
+note: required by a bound in `__assert_nogc`
+ --> tests/ui/leaf_member.rs:3:10
+  |
+3 | #[derive(Leaf)]
+  |          ^^^^ required by this bound in `__assert_nogc`
+  = note: this error originates in the derive macro `Leaf` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -1,7 +1,8 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{
-	DeriveInput, Error, Ident, LitStr, Result, Token, Type, parenthesized,
+	DeriveInput, Error, GenericParam, Generics, Ident, Lifetime, LifetimeParam, LitStr, Result,
+	Token, Type, parenthesized,
 	parse::{Parse, ParseStream},
 	spanned::Spanned as _,
 	token,
@@ -164,7 +165,7 @@ impl TypedField {
 		// optional flatten is handled in same way as serde
 		if self.attr.flatten {
 			return quote! {
-				#ident: <#ty as ParseTypedObj>::parse(&obj).ok(),
+				#ident: <#ty as ParseTypedObj>::parse(s, obj).ok(),
 			};
 		}
 
@@ -178,15 +179,15 @@ impl TypedField {
 
 		quote! {
 			#ident: {
-				let __value = if let Some(__v) = obj.get(__names[#name].clone())? {
+				let __value = if let Some(__v) = obj.get(s, __names[#name].clone())? {
 					Some(__v)
-				} #(else if let Some(__v) = obj.get(__names[#aliases].clone())? {
+				} #(else if let Some(__v) = obj.get(s, __names[#aliases].clone())? {
 					Some(__v)
 				})* else {
 					None
 				};
 
-				__value.map(<#ty as FromUntyped>::from_untyped).transpose()?
+				__value.map(|__v| <#ty as FromUntyped>::from_untyped(s, __v)).transpose()?
 			},
 		}
 	}
@@ -198,7 +199,7 @@ impl TypedField {
 		// optional flatten is handled in same way as serde
 		if self.attr.flatten {
 			return quote! {
-				#ident: <#ty as ParseTypedObj>::parse(&obj)?,
+				#ident: <#ty as ParseTypedObj>::parse(s, obj)?,
 			};
 		}
 
@@ -219,15 +220,15 @@ impl TypedField {
 
 		quote! {
 			#ident: {
-				let __value = if let Some(__v) = obj.get(__names[#name].clone())? {
+				let __value = if let Some(__v) = obj.get(s, __names[#name].clone())? {
 					__v
-				} #(else if let Some(__v) = obj.get(__names[#aliases].clone())? {
+				} #(else if let Some(__v) = obj.get(s, __names[#aliases].clone())? {
 					__v
 				})* else {
 					return Err(ErrorKind::NoSuchField(__names[#error_text].clone(), vec![]).into());
 				};
 
-				<#ty as FromUntyped>::from_untyped(__value)?
+				<#ty as FromUntyped>::from_untyped(s, __value)?
 			},
 		}
 	}
@@ -240,12 +241,12 @@ impl TypedField {
 				if self.is_option {
 					quote! {
 						if let Some(value) = self.#ident {
-							<#ty as SerializeTypedObj>::serialize(value, out)?;
+							<#ty as SerializeTypedObj>::serialize(value, s, out)?;
 						}
 					}
 				} else {
 					quote! {
-						<#ty as SerializeTypedObj>::serialize(self.#ident, out)?;
+						<#ty as SerializeTypedObj>::serialize(self.#ident, s, out)?;
 					}
 				}
 			},
@@ -270,14 +271,14 @@ impl TypedField {
 						out.field(__names[#name].clone())
 							#hide
 							#add
-							.try_thunk(<#ty as IntoUntyped>::into_lazy_untyped(value))?;
+							.try_thunk(<#ty as IntoUntyped>::into_lazy_untyped(value, s))?;
 					}
 				} else {
 					quote! {
 						out.field(__names[#name].clone())
 							#hide
 							#add
-							.try_value(<#ty as IntoUntyped>::into_untyped(value)?)?;
+							.try_value(<#ty as IntoUntyped>::into_untyped(value, s)?)?;
 					}
 				};
 				if self.is_option {
@@ -341,7 +342,9 @@ pub fn derive_into_untyped_inner(input: DeriveInput) -> Result<TokenStream> {
 		.map(TypedField::parse)
 		.collect::<Result<Vec<_>>>()?;
 
-	let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+	let (lt, scoped_generics) = scope_generics(&input.generics);
+	let (impl_generics, _, _) = scoped_generics.split_for_impl();
+	let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
 	let capacity = fields.len();
 
@@ -357,18 +360,18 @@ pub fn derive_into_untyped_inner(input: DeriveInput) -> Result<TokenStream> {
 		const _: () = {
 			use ::jrsonnet_evaluator::typed::__typed_macro_prelude::*;
 
-			impl #impl_generics IntoUntyped for #ident #ty_generics #where_clause {
-				fn into_untyped(value: Self) -> JrResult<Val> {
-					let mut out = ObjValueBuilder::with_capacity(#capacity);
-					value.serialize(&mut out)?;
-					Ok(Val::Obj(out.build()))
+			impl #impl_generics IntoUntyped<#lt> for #ident #ty_generics #where_clause {
+				fn into_untyped(self, s: &mut Scope<#lt>) -> JrResult<LocalVal<#lt>> {
+					let mut out = LocalObjBuilder::with_capacity(#capacity);
+					SerializeTypedObj::serialize(self, s, &mut out)?;
+					Ok(LocalVal::Obj(out.build(s)))
 				}
 			}
 
 			#names_expanded
 
-			impl #impl_generics SerializeTypedObj for #ident #ty_generics #where_clause {
-				fn serialize(self, out: &mut ObjValueBuilder) -> JrResult<()> {
+			impl #impl_generics SerializeTypedObj<#lt> for #ident #ty_generics #where_clause {
+				fn serialize(self, s: &mut Scope<#lt>, out: &mut LocalObjBuilder<#lt>) -> JrResult<()> {
 					NAMES.with(|__names| {
 						#(#fields_serialize)*
 
@@ -391,7 +394,9 @@ pub fn derive_from_untyped_inner(input: DeriveInput) -> Result<TokenStream> {
 		.map(TypedField::parse)
 		.collect::<Result<Vec<_>>>()?;
 
-	let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+	let (lt, scoped_generics) = scope_generics(&input.generics);
+	let (impl_generics, _, _) = scoped_generics.split_for_impl();
+	let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
 	let mut names = Names::default();
 
@@ -405,18 +410,18 @@ pub fn derive_from_untyped_inner(input: DeriveInput) -> Result<TokenStream> {
 		const _: () = {
 			use ::jrsonnet_evaluator::typed::__typed_macro_prelude::*;
 
-			impl #impl_generics FromUntyped for #ident #ty_generics #where_clause {
-				fn from_untyped(value: Val) -> JrResult<Self> {
-					<Self as Typed>::TYPE.check(&value)?;
+			impl #impl_generics FromUntyped<#lt> for #ident #ty_generics #where_clause {
+				fn from_untyped(s: &mut Scope<#lt>, value: LocalVal<#lt>) -> JrResult<Self> {
+					<Self as Typed>::TYPE.check(s, &value)?;
 					let obj = value.as_obj().expect("shape is correct");
-					Self::parse(&obj)
+					<Self as ParseTypedObj>::parse(s, obj)
 				}
 			}
 
 			#names_expanded
 
-			impl #impl_generics ParseTypedObj for #ident #ty_generics #where_clause {
-				fn parse(obj: &ObjValue) -> JrResult<Self> {
+			impl #impl_generics ParseTypedObj<#lt> for #ident #ty_generics #where_clause {
+				fn parse(s: &mut Scope<#lt>, obj: LocalObj<#lt>) -> JrResult<Self> {
 					NAMES.with(|__names| Ok(Self {
 						#(#fields_parse)*
 					}))
@@ -424,4 +429,18 @@ pub fn derive_from_untyped_inner(input: DeriveInput) -> Result<TokenStream> {
 			}
 		};
 	})
+}
+
+fn scope_generics(generics: &Generics) -> (Lifetime, Generics) {
+	if let Some(lt) = generics.params.iter().find_map(|p| match p {
+		GenericParam::Lifetime(l) => Some(l.lifetime.clone()),
+		_ => None,
+	}) {
+		return (lt, generics.clone());
+	}
+	let lt = Lifetime::new("'__s", proc_macro2::Span::call_site());
+	let mut out = generics.clone();
+	out.params
+		.insert(0, GenericParam::Lifetime(LifetimeParam::new(lt.clone())));
+	(lt, out)
 }

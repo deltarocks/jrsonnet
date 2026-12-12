@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: type has drop glue: declare #[gc(drop = deferred)] or #[gc(drop = send)]
+ --> tests/ui/missing_drop_kind.rs:3:10
+  |
+3 | #[derive(Trace)]
+  |          ^^^^^ evaluation of `_` failed here

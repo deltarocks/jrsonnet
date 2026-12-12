@@ -2,9 +2,9 @@
 
 use std::fmt::Display;
 
-use jrsonnet_gcmodule::Acyclic;
+use jrsonnet_gc::Leaf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Acyclic)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Leaf)]
 pub enum ValType {
 	Bool,
 	Null,
@@ -40,7 +40,7 @@ impl Display for ValType {
 	}
 }
 
-#[derive(Debug, Clone, PartialEq, Acyclic)]
+#[derive(Debug, Clone, PartialEq, Leaf)]
 pub enum ComplexValType {
 	Any,
 	Char,

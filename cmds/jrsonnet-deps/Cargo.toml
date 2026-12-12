@@ -14,8 +14,10 @@ workspace = true
 
 [dependencies]
 jrsonnet-evaluator.workspace = true
+jrsonnet-gc.workspace = true
 jrsonnet-ir.workspace = true
 jrsonnet-ir-parser.workspace = true
+bumpalo.workspace = true
 jrsonnet-cli.workspace = true
 jrsonnet-pack.workspace = true
 

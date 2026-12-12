@@ -1,283 +1,34 @@
-use std::{cell::Cell, fmt, rc::Rc};
-
-use rowan::{GreenNode, TextRange};
+use std::cell::Cell;
 
 use crate::{
 	AstToken, SyntaxKind,
 	SyntaxKind::*,
-	SyntaxNode, T, TS,
+	T, TS,
 	event::Event,
-	marker::{CompletedMarker, Marker},
+	marker::{CompletedMarker, Parser},
 	nodes::{BinaryOperatorKind, Literal, Number, Text, UnaryOperatorKind},
+	syntax_error::ExpectedSyntax,
 	token_set::SyntaxKindSet,
 };
 
-pub struct Parse {
-	pub green_node: GreenNode,
-	pub errors: Vec<LocatedSyntaxError>,
+/// Parses the whole token stream as a jsonnet source file.
+pub(crate) fn parse(kinds: Vec<SyntaxKind>) -> Vec<Event> {
+	let mut p = Parser::new(kinds);
+	source_file(&mut p);
+	p.finish()
 }
 
-pub struct Parser {
-	// TODO: remove all trivia before feeding to parser?
-	kinds: Vec<SyntaxKind>,
-	pub offset: usize,
-	pub events: Vec<Event>,
-	pub entered: u32,
-	pub hints: Vec<(u32, TextRange, String)>,
-	pub last_error_token: usize,
-	expected_syntax_tracking_state: Rc<Cell<ExpectedSyntax>>,
-	steps: Cell<u64>,
-}
-
-#[derive(Clone, Debug)]
-pub enum SyntaxError {
-	Unexpected {
-		expected: ExpectedSyntax,
-		found: SyntaxKind,
-	},
-	Missing {
-		expected: ExpectedSyntax,
-	},
-	Custom {
-		error: String,
-	},
-	Hint {
-		error: String,
-	},
-}
-impl fmt::Display for SyntaxError {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			SyntaxError::Unexpected { expected, found } => {
-				write!(f, "unexpected {found:?}, expecting {expected}")
-			}
-			SyntaxError::Missing { expected } => write!(f, "missing {expected}"),
-			SyntaxError::Custom { error } | SyntaxError::Hint { error } => write!(f, "{error}"),
+fn source_file(p: &mut Parser) {
+	let m = p.start();
+	expr(p);
+	if !p.at(EOF) {
+		let m = p.start();
+		while !p.at(EOF) {
+			p.bump();
 		}
+		m.complete_error(p, "unexpected tokens after end");
 	}
-}
-
-#[derive(Debug)]
-pub struct LocatedSyntaxError {
-	pub error: SyntaxError,
-	pub range: TextRange,
-}
-
-impl Parser {
-	pub fn new(kinds: Vec<SyntaxKind>) -> Self {
-		Self {
-			kinds,
-			offset: 0,
-			events: vec![],
-			entered: 0,
-			last_error_token: 0,
-			hints: vec![],
-			expected_syntax_tracking_state: Rc::new(Cell::new(ExpectedSyntax::Unnamed(TS![]))),
-			steps: Cell::new(0),
-		}
-	}
-	pub fn clear_outdated_hints(&mut self) {
-		let amount = self
-			.hints
-			.iter()
-			.rev()
-			.take_while(|h| h.0 > self.entered)
-			.count();
-		self.hints.truncate(self.hints.len() - amount);
-	}
-	fn clear_expected_syntaxes(&self) {
-		self.expected_syntax_tracking_state
-			.set(ExpectedSyntax::Unnamed(TS![]));
-	}
-	pub fn start(&mut self) -> Marker {
-		let start_event_idx = self.events.len();
-		self.events.push(Event::Pending);
-		self.entered += 1;
-		Marker::new(start_event_idx)
-	}
-	// pub fn start_ranger(&mut self) -> Ranger {
-	// 	let pos = self.offset;
-	// 	Ranger { pos }
-	// }
-	pub fn parse(mut self) -> Vec<Event> {
-		let m = self.start();
-		expr(&mut self);
-		if !self.at(EOF) {
-			let m = self.start();
-			while !self.at(EOF) {
-				self.bump();
-			}
-			m.complete_error(&mut self, "unexpected tokens after end");
-		}
-		m.complete(&mut self, SOURCE_FILE);
-
-		self.events
-	}
-
-	pub(crate) fn expect(&mut self, kind: SyntaxKind) {
-		self.expect_with_recovery_set(kind, TS![]);
-	}
-
-	pub(crate) fn expect_with_recovery_set(
-		&mut self,
-		kind: SyntaxKind,
-		recovery_set: SyntaxKindSet,
-	) {
-		if self.at(kind) {
-			if kind != EOF {
-				self.bump();
-			}
-		} else {
-			self.error_with_recovery_set(recovery_set);
-		}
-	}
-
-	// pub(crate) fn expect_with_no_skip(&mut self, kind: SyntaxKind) {
-	// 	if self.at(kind) {
-	// 		self.bump();
-	// 	} else {
-	// 		self.error_with_no_skip();
-	// 	}
-	// }
-	pub fn error_with_no_skip(&mut self) -> CompletedMarker {
-		self.error_with_recovery_set(SyntaxKindSet::ALL)
-	}
-
-	pub fn error_with_recovery_set(&mut self, recovery_set: SyntaxKindSet) -> CompletedMarker {
-		let expected = self.expected_syntax_tracking_state.get();
-		self.expected_syntax_tracking_state
-			.set(ExpectedSyntax::Unnamed(TS![]));
-
-		if self.at_end() || self.at_ts(recovery_set) {
-			let m = self.start();
-			return m.complete_missing(self, expected);
-		}
-
-		let current_token = self.current();
-
-		self.last_error_token = self.offset;
-
-		let m = self.start();
-		self.bump();
-		let m = m.complete_unexpected(self, expected, current_token);
-		self.clear_expected_syntaxes();
-		m
-	}
-	fn bump_assert(&mut self, kind: SyntaxKind) {
-		assert!(self.at(kind), "expected {kind:?}");
-		self.bump_remap(self.current());
-	}
-	fn bump(&mut self) {
-		self.bump_remap(self.current());
-	}
-	fn bump_remap(&mut self, kind: SyntaxKind) {
-		assert_ne!(self.offset, self.kinds.len(), "already at end");
-		self.events.push(Event::Token { kind });
-		self.offset += 1;
-		self.clear_expected_syntaxes();
-	}
-	fn step(&self) {
-		use std::fmt::Write;
-		let steps = self.steps.get();
-		if steps >= 15_000_000 {
-			let mut out = "seems like parsing is stuck".to_owned();
-			{
-				let last = 20;
-				write!(out, "\n\nLast {last} events:").unwrap();
-				for (i, event) in self
-					.events
-					.iter()
-					.skip(self.events.len().saturating_sub(last))
-					.enumerate()
-				{
-					write!(out, "\n{i}. {event:?}").unwrap();
-				}
-			}
-			{
-				let next = 20;
-				write!(out, "\n\nNext {next} tokens:").unwrap();
-				for (i, tok) in self.kinds.iter().skip(self.offset).take(next).enumerate() {
-					write!(out, "\n{i}. {tok:?}").unwrap();
-				}
-			}
-			panic!("{out}")
-		}
-		self.steps.set(steps + 1);
-	}
-	fn nth(&self, i: usize) -> SyntaxKind {
-		self.step();
-		let mut offset = self.offset;
-		for _ in 0..i {
-			offset += 1;
-		}
-		self.kinds.get(offset).copied().unwrap_or(EOF)
-	}
-	fn current(&self) -> SyntaxKind {
-		self.nth(0)
-	}
-	#[must_use]
-	pub(crate) fn expected_syntax_name(&self, name: &'static str) -> ExpectedSyntaxGuard {
-		self.expected_syntax_tracking_state
-			.set(ExpectedSyntax::Named(name));
-
-		ExpectedSyntaxGuard::new(Rc::clone(&self.expected_syntax_tracking_state))
-	}
-	pub fn at(&self, kind: SyntaxKind) -> bool {
-		self.nth_at(0, kind)
-	}
-	pub fn nth_at(&self, n: usize, kind: SyntaxKind) -> bool {
-		if n == 0
-			&& let ExpectedSyntax::Unnamed(kinds) = self.expected_syntax_tracking_state.get()
-		{
-			let kinds = kinds.with(kind);
-			self.expected_syntax_tracking_state
-				.set(ExpectedSyntax::Unnamed(kinds));
-		}
-		self.nth(n) == kind
-	}
-	pub fn at_ts(&self, set: SyntaxKindSet) -> bool {
-		if let ExpectedSyntax::Unnamed(kinds) = self.expected_syntax_tracking_state.get() {
-			let kinds = kinds.union(set);
-			self.expected_syntax_tracking_state
-				.set(ExpectedSyntax::Unnamed(kinds));
-		}
-		set.contains(self.current())
-	}
-	pub fn at_end(&self) -> bool {
-		self.at(EOF)
-	}
-}
-pub struct ExpectedSyntaxGuard {
-	expected_syntax_tracking_state: Rc<Cell<ExpectedSyntax>>,
-}
-
-impl ExpectedSyntaxGuard {
-	fn new(expected_syntax_tracking_state: Rc<Cell<ExpectedSyntax>>) -> Self {
-		Self {
-			expected_syntax_tracking_state,
-		}
-	}
-}
-
-impl Drop for ExpectedSyntaxGuard {
-	fn drop(&mut self) {
-		self.expected_syntax_tracking_state
-			.set(ExpectedSyntax::Unnamed(TS![]));
-	}
-}
-
-#[derive(Clone, Debug, Copy)]
-pub enum ExpectedSyntax {
-	Named(&'static str),
-	Unnamed(SyntaxKindSet),
-}
-impl fmt::Display for ExpectedSyntax {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Named(name) => write!(f, "{name}"),
-			Self::Unnamed(set) => write!(f, "{set}"),
-		}
-	}
+	m.complete(p, SOURCE_FILE);
 }
 
 fn expr(p: &mut Parser) -> CompletedMarker {
@@ -959,10 +710,4 @@ fn lhs_basic(p: &mut Parser) -> Result<CompletedMarker, CompletedMarker> {
 	} else {
 		return Err(p.error_with_no_skip());
 	})
-}
-
-impl Parse {
-	pub fn syntax(&self) -> SyntaxNode {
-		SyntaxNode::new_root(self.green_node.clone())
-	}
 }

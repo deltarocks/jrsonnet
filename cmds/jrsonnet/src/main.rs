@@ -190,6 +190,13 @@ fn main_real(opts: Opts) -> Result<(), Error> {
 	let mut s = State::builder();
 	s.import_resolver(import_resolver).context_initializer(std);
 	let s = s.build();
+	let owned;
+	let s: &State = if opts.gc.skip_teardown() {
+		Box::leak(Box::new(s))
+	} else {
+		owned = s;
+		&owned
+	};
 	let _s = s.enter();
 
 	let input = opts.input.input.ok_or(Error::MissingInputArgument)?;
@@ -214,12 +221,8 @@ fn main_real(opts: Opts) -> Result<(), Error> {
 
 	#[cfg(feature = "exp-apply")]
 	for apply in opts.input.exp_apply {
-		use jrsonnet_evaluator::{InitialUnderscore, Thunk};
-		val = s.evaluate_snippet_with(
-			"<exp_apply>".to_owned(),
-			&apply,
-			&InitialUnderscore(Thunk::evaluated(val)),
-		)?;
+		use jrsonnet_evaluator::InitialUnderscore;
+		val = s.evaluate_snippet_with("<exp_apply>".to_owned(), &apply, &InitialUnderscore(val))?;
 	}
 
 	let manifest_format = opts.manifest.manifest_format();

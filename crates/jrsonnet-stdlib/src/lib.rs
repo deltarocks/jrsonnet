@@ -1,25 +1,24 @@
 #![allow(clippy::similar_names)]
 
-use std::{
-	cell::{Ref, RefCell, RefMut},
-	collections::HashMap,
-	f64,
-	rc::Rc,
-};
+use std::{collections::HashMap, f64, rc::Rc};
 
 pub use arrays::*;
 pub use compat::*;
 pub use encoding::*;
 pub use hash::*;
 use jrsonnet_evaluator::{
-	IStr, InitialContextBuilder, NumValue, ObjValue, ObjValueBuilder, Source, Thunk, Val,
+	Func, InitialContextBuilder, LocalObj, LocalObjBuilder, LocalVal, NumValue, Obj, Source, Thunk,
+	Val,
 	error::Result,
-	function::{CallLocation, FuncVal, builtin_id},
+	function::{CallLocation, LocalFunc, builtin_id},
 	tla::TlaArg,
 	trace::PathResolver,
 	typed::SerializeTypedObj as _,
+	val::HeapVal,
 };
-use jrsonnet_gcmodule::{Acyclic, Cc, Trace};
+use jrsonnet_gc::{
+	GcCellMap, GcFree, Global, HeapIStr, IStr, Leaf, Local, Member, Scope, Trace, with_scope,
+};
 use jrsonnet_macros::{IntoUntyped, Typed};
 pub use manifest::*;
 pub use math::*;
@@ -394,27 +393,26 @@ struct Builtins {
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn stdlib_uncached(settings: Cc<RefCell<Settings>>) -> ObjValue {
-	let mut builder = ObjValueBuilder::new();
+pub fn stdlib_uncached<'s>(s: &mut Scope<'s>, settings: Local<'s, HeapSettings>) -> LocalObj<'s> {
+	let mut builder = LocalObjBuilder::new();
 
 	let builtins = Builtins::default();
-	builtins.serialize(&mut builder).expect("no conflicts");
+	builtins.serialize(s, &mut builder).expect("no conflicts");
 
 	builder.method(
 		"extVar",
-		builtin_ext_var {
-			settings: settings.clone(),
-		},
+		LocalFunc::builtin(s, builtin_ext_varRooted { settings }),
 	);
 	builder.method(
 		"native",
-		builtin_native {
-			settings: settings.clone(),
-		},
+		LocalFunc::builtin(s, builtin_nativeRooted { settings }),
 	);
-	builder.method("trace", builtin_trace { settings });
+	builder.method(
+		"trace",
+		LocalFunc::builtin(s, builtin_traceRooted { settings }),
+	);
 
-	builder.field("pi").hide().value(Val::Num(
+	builder.field("pi").hide().value(LocalVal::Num(
 		NumValue::new(f64::consts::PI).expect("pi is finite"),
 	));
 
@@ -424,36 +422,46 @@ pub fn stdlib_uncached(settings: Cc<RefCell<Settings>>) -> ObjValue {
 		let regex_cache = RegexCache::default();
 		builder.method(
 			"regexFullMatch",
-			builtin_regex_full_match {
-				cache: regex_cache.clone(),
-			},
+			LocalFunc::builtin(
+				s,
+				builtin_regex_full_match {
+					cache: regex_cache.clone(),
+				},
+			),
 		);
 		builder.method(
 			"regexPartialMatch",
-			builtin_regex_partial_match {
-				cache: regex_cache.clone(),
-			},
+			LocalFunc::builtin(
+				s,
+				builtin_regex_partial_match {
+					cache: regex_cache.clone(),
+				},
+			),
 		);
 		builder.method(
 			"regexReplace",
-			builtin_regex_replace {
-				cache: regex_cache.clone(),
-			},
+			LocalFunc::builtin(
+				s,
+				builtin_regex_replace {
+					cache: regex_cache.clone(),
+				},
+			),
 		);
 		builder.method(
 			"regexGlobalReplace",
-			builtin_regex_global_replace { cache: regex_cache },
+			LocalFunc::builtin(s, builtin_regex_global_replace { cache: regex_cache }),
 		);
 	};
 
-	builder.build()
+	builder.build(s)
 }
 
-pub trait TracePrinter: Acyclic {
+pub trait TracePrinter: GcFree {
 	fn print_trace(&self, loc: CallLocation, value: IStr);
 }
+jrsonnet_gc::gc_free_dyn!(dyn TracePrinter);
 
-#[derive(Acyclic)]
+#[derive(Clone, Leaf)]
 pub struct StdTracePrinter {
 	resolver: PathResolver,
 }
@@ -480,82 +488,129 @@ impl TracePrinter for StdTracePrinter {
 	}
 }
 
-#[derive(Clone, Trace)]
-pub struct Settings {
-	/// Used for `std.extVar`
-	pub ext_vars: HashMap<IStr, TlaArg>,
-	/// Used for `std.native`
-	pub ext_natives: HashMap<IStr, Val>,
-	/// Used for `std.trace`
-	pub trace_printer: Rc<dyn TracePrinter>,
-	/// Used for `std.thisFile`
-	pub path_resolver: PathResolver,
+#[derive(Trace)]
+#[gc(drop = deferred, rooted_derive(Clone), rooted_names(HeapVal = LocalVal))]
+pub enum HeapExtVar {
+	Str(IStr),
+	LocalVal(HeapVal),
+	Import(String),
+	ImportStr(String),
+	InlineCode(String),
 }
 
-#[derive(Trace, Clone)]
+impl<'s> ExtVar<'s> {
+	fn from_tla(s: &mut Scope<'s>, arg: TlaArg) -> Self {
+		match arg {
+			TlaArg::String(v) => Self::Str(v),
+			TlaArg::LocalVal(v) => Self::LocalVal(v.to_val(s)),
+			TlaArg::Import(p) => Self::Import(p),
+			TlaArg::ImportStr(p) => Self::ImportStr(p),
+			TlaArg::InlineCode(p) => Self::InlineCode(p),
+		}
+	}
+	fn evaluate_tailstrict(self, s: &mut Scope<'s>) -> Result<LocalVal<'s>> {
+		let arg = match self {
+			Self::LocalVal(v) => return Ok(v),
+			Self::Str(v) => TlaArg::String(v),
+			Self::Import(p) => TlaArg::Import(p),
+			Self::ImportStr(p) => TlaArg::ImportStr(p),
+			Self::InlineCode(p) => TlaArg::InlineCode(p),
+		};
+		arg.evaluate_tailstrict(s)
+	}
+}
+
+#[derive(Trace)]
+#[gc(drop = deferred, no_root, rooted_names(HeapVal = LocalVal))]
+pub struct HeapSettings {
+	/// Used for `std.extVar`
+	ext_vars: GcCellMap<HeapIStr, Member<HeapExtVar>>,
+	/// Used for `std.native`
+	ext_natives: GcCellMap<HeapIStr, HeapVal>,
+	/// Used for `std.trace`
+	#[gc(leaf)]
+	trace_printer: Rc<dyn TracePrinter>,
+	/// Used for `std.thisFile`
+	#[gc(leaf)]
+	path_resolver: PathResolver,
+}
+
+#[derive(Clone)]
 pub struct ContextInitializer {
 	/// std without applied thisFile overlay
-	stdlib_obj: ObjValue,
-	settings: Cc<RefCell<Settings>>,
+	stdlib_obj: Obj,
+	settings: Global<HeapSettings>,
 }
 impl ContextInitializer {
 	pub fn new(resolver: PathResolver) -> Self {
-		let settings = Settings {
-			ext_vars: HashMap::new(),
-			ext_natives: HashMap::new(),
-			trace_printer: Rc::new(StdTracePrinter::new(resolver.clone())),
-			path_resolver: resolver,
-		};
-		let settings = Cc::new(RefCell::new(settings));
-		let stdlib_obj = stdlib_uncached(settings.clone());
-		Self {
-			stdlib_obj,
-			settings,
-		}
+		with_scope(|s| {
+			let settings = s.alloc(Settings {
+				ext_vars: HashMap::new(),
+				ext_natives: HashMap::new(),
+				trace_printer: Rc::new(StdTracePrinter::new(resolver.clone())),
+				path_resolver: resolver,
+			});
+			let stdlib_obj = stdlib_uncached(s, settings);
+			Self {
+				stdlib_obj: Obj::from_obj(s, stdlib_obj),
+				settings: Global::new(s, settings),
+			}
+		})
 	}
-	pub fn settings(&self) -> Ref<'_, Settings> {
-		self.settings.borrow()
+	pub fn path_resolver(&self) -> PathResolver {
+		self.settings
+			.with(|_, settings| settings.path_resolver.clone())
 	}
-	pub fn settings_mut(&self) -> RefMut<'_, Settings> {
-		self.settings.borrow_mut()
+	pub fn add_ext_tla(&self, name: IStr, value: TlaArg) {
+		self.settings.with(|s, settings| {
+			let var = ExtVar::from_tla(s, value);
+			let var = s.alloc(var);
+			settings.ext_vars.insert(name, var);
+		});
 	}
 	pub fn add_ext_var(&self, name: IStr, value: Val) {
-		self.settings_mut()
-			.ext_vars
-			.insert(name, TlaArg::Val(value));
+		self.add_ext_tla(name, TlaArg::LocalVal(value));
 	}
 	pub fn add_ext_str(&self, name: IStr, value: IStr) {
-		self.settings_mut()
-			.ext_vars
-			.insert(name, TlaArg::String(value));
+		self.add_ext_tla(name, TlaArg::String(value));
 	}
 	pub fn add_ext_code(&self, name: &str, code: impl AsRef<str>) -> Result<()> {
 		// self.data_mut().volatile_files.insert(source_name, code);
-		self.settings_mut()
-			.ext_vars
-			.insert(name.into(), TlaArg::InlineCode(code.as_ref().to_owned()));
+		self.add_ext_tla(name.into(), TlaArg::InlineCode(code.as_ref().to_owned()));
 		Ok(())
 	}
-	pub fn add_native(&self, name: impl Into<IStr>, cb: impl Into<FuncVal>) {
-		self.settings_mut()
-			.ext_natives
-			.insert(name.into(), Val::Func(cb.into()));
+	pub fn add_native(&self, name: impl Into<IStr>, cb: impl Into<Func>) {
+		let name = name.into();
+		let cb = cb.into();
+		self.settings.with(|s, settings| {
+			settings
+				.ext_natives
+				.insert(name, LocalVal::Func(cb.to_func(s)));
+		});
 	}
 }
 impl jrsonnet_evaluator::ContextInitializer for ContextInitializer {
-	fn populate(&self, source: Source, builder: &mut InitialContextBuilder) {
-		let mut std = ObjValueBuilder::new();
-		std.with_super(self.stdlib_obj.clone());
+	fn populate<'s>(
+		&self,
+		s: &mut Scope<'s>,
+		source: Source,
+		builder: &mut InitialContextBuilder<'s>,
+	) {
+		let mut std = LocalObjBuilder::new();
+		std.with_super(self.stdlib_obj.to_obj(s));
 		std.field("thisFile").hide().value({
 			let source_path = source.source_path();
 			source_path.path().map_or_else(
 				|| source_path.to_string(),
-				|p| self.settings().path_resolver.resolve(p),
+				|p| self.settings.get(s).path_resolver.resolve(p),
 			)
 		});
-		let stdlib_with_this_file = std.build();
+		let stdlib_with_this_file = std.build(s);
 
-		builder.bind("std", Thunk::evaluated(Val::Obj(stdlib_with_this_file)));
+		builder.bind(
+			"std",
+			Thunk::evaluated(LocalVal::Obj(stdlib_with_this_file)),
+		);
 	}
 	fn as_any(&self) -> &dyn std::any::Any {
 		self

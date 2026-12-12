@@ -2,17 +2,18 @@ use std::{fmt::Display, rc::Rc};
 
 pub(crate) mod conversions;
 pub use conversions::*;
-use jrsonnet_gcmodule::Acyclic;
+use jrsonnet_gc::{Leaf, Scope, scope};
 pub use jrsonnet_types::{ComplexValType, ValType};
 use thiserror::Error;
 
 use crate::{
-	Val,
+	LocalVal,
+	arr::LocalArr,
 	error::{Error, ErrorKind, Result},
 	in_description_frame,
 };
 
-#[derive(Debug, Error, Clone, Acyclic)]
+#[derive(Debug, Error, Clone, Leaf)]
 pub enum TypeError {
 	#[error("expected {0}, got {1}")]
 	ExpectedGot(ComplexValType, ValType),
@@ -33,7 +34,7 @@ impl From<TypeError> for Error {
 	}
 }
 
-#[derive(Debug, Clone, Acyclic)]
+#[derive(Debug, Clone, Leaf)]
 pub struct TypeLocError(Box<TypeError>, ValuePathStack);
 impl From<TypeError> for TypeLocError {
 	fn from(e: TypeError) -> Self {
@@ -55,7 +56,7 @@ impl Display for TypeLocError {
 	}
 }
 
-#[derive(Debug, Clone, Acyclic)]
+#[derive(Debug, Clone, Leaf)]
 pub struct TypeLocErrorList(Vec<TypeLocError>);
 impl Display for TypeLocErrorList {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -88,7 +89,7 @@ impl Display for TypeLocErrorList {
 fn push_type_description(
 	error_reason: impl Fn() -> String,
 	path: impl Fn() -> ValuePathItem,
-	item: impl Fn() -> Result<()>,
+	item: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
 	in_description_frame(error_reason, || match item() {
 		Ok(()) => Ok(()),
@@ -101,13 +102,29 @@ fn push_type_description(
 	})
 }
 
+fn check_arr_item<'s>(
+	s: &mut Scope<'s>,
+	elem_type: &ComplexValType,
+	a: LocalArr<'s>,
+	i: u32,
+) -> Result<()> {
+	push_type_description(
+		|| format!("array index {i}"),
+		|| ValuePathItem::Index(u64::from(i)),
+		|| {
+			let item = a.get32(s, i)?.expect("in bounds");
+			elem_type.check(s, &item)
+		},
+	)
+}
+
 // TODO: check_fast for fast path of union type checking
 pub trait CheckType {
-	fn check(&self, value: &Val) -> Result<()>;
+	fn check<'s>(&self, s: &mut Scope<'s>, value: &LocalVal<'s>) -> Result<()>;
 }
 
 impl CheckType for ValType {
-	fn check(&self, value: &Val) -> Result<()> {
+	fn check<'s>(&self, _s: &mut Scope<'s>, value: &LocalVal<'s>) -> Result<()> {
 		let got = value.value_type();
 		if got != *self {
 			let loc_error: TypeLocError = TypeError::ExpectedGot((*self).into(), got).into();
@@ -117,7 +134,7 @@ impl CheckType for ValType {
 	}
 }
 
-#[derive(Clone, Debug, Acyclic)]
+#[derive(Clone, Debug, Leaf)]
 enum ValuePathItem {
 	Field(Rc<str>),
 	Index(u64),
@@ -132,7 +149,7 @@ impl Display for ValuePathItem {
 	}
 }
 
-#[derive(Clone, Debug, Acyclic)]
+#[derive(Clone, Debug, Leaf)]
 struct ValuePathStack(Vec<ValuePathItem>);
 impl Display for ValuePathStack {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -146,16 +163,18 @@ impl Display for ValuePathStack {
 
 impl CheckType for ComplexValType {
 	#[allow(clippy::too_many_lines)]
-	fn check(&self, value: &Val) -> Result<()> {
+	fn check<'s>(&self, s: &mut Scope<'s>, value: &LocalVal<'s>) -> Result<()> {
 		match self {
 			Self::Any => Ok(()),
-			Self::Simple(t) => t.check(value),
+			Self::Simple(t) => t.check(s, value),
 			Self::Char => match value {
-				Val::Str(s) if s.len() == 1 || s.clone().into_flat().chars().count() == 1 => Ok(()),
+				LocalVal::Str(s) if s.len() == 1 || s.clone().into_flat().chars().count() == 1 => {
+					Ok(())
+				}
 				v => Err(TypeError::ExpectedGot(self.clone(), v.value_type()).into()),
 			},
 			Self::BoundedNumber(from, to) => {
-				if let Val::Num(n) = value {
+				if let LocalVal::Num(n) = value {
 					let n = n.get();
 					if from.is_some_and(|from| from > n) || to.is_some_and(|to| to < n) {
 						return Err(TypeError::BoundsFailed(n, *from, *to).into());
@@ -166,52 +185,48 @@ impl CheckType for ComplexValType {
 				}
 			}
 			Self::Array(elem_type) => match value {
-				Val::Arr(a) => {
-					for (i, item) in a.iter().enumerate() {
-						push_type_description(
-							|| format!("array index {i}"),
-							|| ValuePathItem::Index(i as u64),
-							|| elem_type.check(&item.clone()?),
-						)?;
+				LocalVal::Arr(a) => {
+					for i in 0..a.len32() {
+						scope!(let c, s);
+						check_arr_item(c, elem_type, *a, i)?;
 					}
 					Ok(())
 				}
 				v => Err(TypeError::ExpectedGot(self.clone(), v.value_type()).into()),
 			},
 			Self::ArrayRef(elem_type) => match value {
-				Val::Arr(a) => {
-					for (i, item) in a.iter().enumerate() {
-						push_type_description(
-							|| format!("array index {i}"),
-							|| ValuePathItem::Index(i as u64),
-							|| elem_type.check(&item.clone()?),
-						)?;
+				LocalVal::Arr(a) => {
+					for i in 0..a.len32() {
+						scope!(let c, s);
+						check_arr_item(c, elem_type, *a, i)?;
 					}
 					Ok(())
 				}
 				v => Err(TypeError::ExpectedGot(self.clone(), v.value_type()).into()),
 			},
 			Self::AttrsOf(a) => match value {
-				Val::Obj(o) => {
-					for (_key, value) in o.iter(
+				LocalVal::Obj(o) => {
+					for key in o.fields(
+						s,
 						#[cfg(feature = "exp-preserve-order")]
 						false,
 					) {
-						let value = value?;
-						a.check(&value)?;
+						scope!(let c, s);
+						let value = o.get(c, key)?.expect("iterating over keys, field exists");
+						a.check(c, &value)?;
 					}
 					Ok(())
 				}
 				v => Err(TypeError::ExpectedGot(self.clone(), v.value_type()).into()),
 			},
 			Self::ObjectRef(elems) => match value {
-				Val::Obj(obj) => {
+				LocalVal::Obj(obj) => {
 					for (k, v) in *elems {
-						if let Some(got_v) = obj.get((*k).into())? {
+						if let Some(got_v) = obj.get(s, (*k).into())? {
 							push_type_description(
 								|| format!("property {k}"),
 								|| ValuePathItem::Field((*k).into()),
-								|| v.check(&got_v),
+								|| v.check(s, &got_v),
 							)?;
 						} else {
 							return Err(
@@ -226,7 +241,7 @@ impl CheckType for ComplexValType {
 			Self::Union(types) => {
 				let mut errors = Vec::new();
 				for ty in types {
-					match ty.check(value) {
+					match ty.check(s, value) {
 						Ok(()) => {
 							return Ok(());
 						}
@@ -241,7 +256,7 @@ impl CheckType for ComplexValType {
 			Self::UnionRef(types) => {
 				let mut errors = Vec::new();
 				for ty in *types {
-					match ty.check(value) {
+					match ty.check(s, value) {
 						Ok(()) => {
 							return Ok(());
 						}
@@ -255,13 +270,13 @@ impl CheckType for ComplexValType {
 			}
 			Self::Sum(types) => {
 				for ty in types {
-					ty.check(value)?;
+					ty.check(s, value)?;
 				}
 				Ok(())
 			}
 			Self::SumRef(types) => {
 				for ty in *types {
-					ty.check(value)?;
+					ty.check(s, value)?;
 				}
 				Ok(())
 			}

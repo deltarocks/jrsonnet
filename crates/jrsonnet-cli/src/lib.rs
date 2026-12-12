@@ -10,7 +10,6 @@ use jrsonnet_evaluator::{
 	FileImportResolver,
 	stack::{StackDepthLimitOverrideGuard, limit_stack_depth},
 };
-use jrsonnet_gcmodule::{ObjectSpace, with_thread_object_space};
 pub use manifest::*;
 pub use stdlib::*;
 pub use tla::*;
@@ -89,13 +88,16 @@ impl GcOpts {
 	pub fn leak_on_exit(&self) -> Option<LeakSpace> {
 		(!self.gc_collect_on_exit).then(|| LeakSpace(PhantomData))
 	}
+	pub fn skip_teardown(&self) -> bool {
+		!self.gc_collect_on_exit && !self.gc_print_stats
+	}
 }
 
 pub struct LeakSpace(PhantomData<()>);
 
 impl Drop for LeakSpace {
 	fn drop(&mut self) {
-		with_thread_object_space(ObjectSpace::leak);
+		jrsonnet_gc::leak_on_exit();
 	}
 }
 
@@ -105,10 +107,30 @@ pub struct GcStatsPrinter {
 impl Drop for GcStatsPrinter {
 	fn drop(&mut self) {
 		eprintln!("=== GC STATS ===");
+		eprintln!("Backend: {}", jrsonnet_gc::BACKEND);
 		if self.collect_before_printing_stats {
-			let collected = jrsonnet_gcmodule::collect_thread_cycles();
-			eprintln!("Collected: {collected}");
+			jrsonnet_gc::collect();
 		}
-		eprintln!("Tracked: {}", jrsonnet_gcmodule::count_thread_tracked());
+		let Some(stats) = jrsonnet_gc::stats() else {
+			eprintln!("Heap was not initialized");
+			return;
+		};
+		eprintln!("Collections: {}", stats.gcs);
+		if let Some(full) = stats.full_gcs {
+			eprintln!("Full collections: {full}");
+		}
+		eprintln!("GC time: {:?}", stats.gc_time);
+		eprintln!(
+			"Allocated: {} objects, {} bytes",
+			stats.alloc_objects, stats.alloc_bytes
+		);
+		if let (Some(objects), Some(bytes)) = (stats.live_objects, stats.live_bytes) {
+			eprintln!("Live: {objects} objects, {bytes} bytes");
+		}
+		if let Some(peak) = stats.peak_live_bytes {
+			eprintln!("Peak live: {peak} bytes");
+		}
+		eprintln!("Roots: {}", stats.roots);
+		eprintln!("Globals: {}", stats.globals);
 	}
 }

@@ -27,9 +27,7 @@ jrsonnet-evaluator = { path = "./crates/jrsonnet-evaluator", version = "0.5.0-pr
 jrsonnet-macros = { path = "./crates/jrsonnet-macros", version = "0.5.0-pre99" }
 jrsonnet-ir = { path = "./crates/jrsonnet-ir", version = "0.5.0-pre99" }
 jrsonnet-ir-parser = { path = "./crates/jrsonnet-ir-parser", version = "0.5.0-pre99" }
-jrsonnet-peg-parser = { path = "./crates/jrsonnet-peg-parser", version = "0.5.0-pre99" }
 jrsonnet-rowan-parser = { path = "./crates/jrsonnet-rowan-parser", version = "0.5.0-pre99" }
-jrsonnet-interner = { path = "./crates/jrsonnet-interner", version = "0.5.0-pre99" }
 jrsonnet-stdlib = { path = "./crates/jrsonnet-stdlib", version = "0.5.0-pre99" }
 jrsonnet-cli = { path = "./crates/jrsonnet-cli", version = "0.5.0-pre99" }
 jrsonnet-types = { path = "./crates/jrsonnet-types", version = "0.5.0-pre99" }
@@ -37,7 +35,8 @@ jrsonnet-formatter = { path = "./crates/jrsonnet-formatter", version = "0.5.0-pr
 jrsonnet-lexer = { path = "./crates/jrsonnet-lexer", version = "0.5.0-pre99" }
 jrsonnet-pkg = { path = "./crates/jrsonnet-pkg", version = "0.5.0-pre99" }
 jrsonnet-pack = { path = "./crates/jrsonnet-pack", version = "0.5.0-pre99" }
-jrsonnet-gcmodule = { version = "0.5.0" }
+jrsonnet-gc = { path = "./crates/jrsonnet-gc", version = "0.5.0-pre99" }
+jrsonnet-gc-derive = { path = "./crates/jrsonnet-gc-derive", version = "0.5.0-pre99" }
 # Diagnostics.
 # hi-doc is my library, which handles text formatting very well, but isn't polished enough yet
 # Previous implementation was based on annotate-snippets, which I don't like for many reasons.
@@ -51,10 +50,14 @@ hi-doc = { version = "0.4.0", default-features = false }
 clap = "4.5"
 clap_complete = "4.5"
 
+# GC
+jrsonnet-gcmodule = { version = "0.5.0" }
+mmtk = { version = "=0.33.0", default-features = false }
+
 # Parsing, manifestification is implemented manually everywhere
 serde = "1.0.228"
 serde_json = "1.0.149"
-serde-saphyr = { version = "2.0.0", default-features = false, features = [
+serde-saphyr = { version = "3", default-features = false, features = [
   "deserialize",
 ] }
 
@@ -63,10 +66,10 @@ anyhow = "1.0.101"
 thiserror = "2.0.18"
 
 # Code formatting
-dprint-core = "0.71.1"
+dprint-core = "0.80.0"
 
 # Evaluator
-stacker = "0.1.23"
+jrsonnet-stacker = "0.1.23"
 smallvec = "1.16.3"
 educe = { version = "0.8.1", default-features = false }
 url = "2.5.8"
@@ -84,6 +87,7 @@ hex = "0.4.3"
 # First (and fast one) is based on peg, second is based on rowan.
 peg = "0.8.5"
 logos = "0.16.1"
+bumpalo = { version = "3.20.3", features = ["collections"] }
 ungrammar = "1.16.1"
 rowan = "0.17.0"
 
@@ -92,6 +96,9 @@ indoc = "2.0"
 tempfile = "3.24"
 pathdiff = "0.2.3"
 hashbrown = "0.17.0"
+allocator-api2 = { version = "0.2.21", default-features = false, features = [
+  "alloc",
+] }
 static_assertions = "1.1"
 rustc-hash = "2.1"
 num-bigint = "0.5.1"
@@ -99,26 +106,26 @@ strsim = "0.11.1"
 proc-macro2 = "1.0"
 quote = "1.0"
 syn = "3.0.3"
+syn-dissect-closure = "0.2.2"
 drop_bomb = "0.1.5"
 base64 = "0.23.0"
 indexmap = "2.13.0"
 itertools = "0.15.0"
 xshell = "0.2.7"
-rstest = "0.28"
+rstest = "0.29"
 
 regex = "1.12"
 lru = "0.19.0"
-
-syn-dissect-closure = "0.2.1"
-
+ 
 # Tests/benchmarks
 insta = { version = "1.46", features = ["glob"] }
 criterion = { version = "0.8" }
+trybuild = "1.0"
 strip-ansi-escapes = "0.2.1"
-nix = { version = "0.31", features = ["process"] }
+nix = { version = "0.32", features = ["process"] }
 
 # Web
-wasm-bindgen = "=0.2.108"
+wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4.56"
 js-sys = "0.3.85"
 console_error_panic_hook = "0.1"
@@ -131,9 +138,10 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 directories = "6"
-gix = { version = "0.90.0", features = ["blocking-network-client"] }
+gix = { version = "0.91.0", features = ["blocking-network-client"] }
 camino = { version = "1.2.2", features = ["serde1"] }
 rustls = { version = "0.23", default-features = false }
+rustls-rustcrypto = "0.1.0-pre.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

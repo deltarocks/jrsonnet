@@ -33,8 +33,7 @@ mod threading {
 	use std::{ffi::c_int, thread::ThreadId};
 
 	pub struct ThreadCTX {
-		interner: *mut jrsonnet_interner::interop::PoolState,
-		gc: *mut jrsonnet_gcmodule::interop::GcState,
+		gc: *mut jrsonnet_gc::interop::ThreadHeapState,
 	}
 
 	/// Golang jrsonnet bindings require Jsonnet VM to be movable.
@@ -49,23 +48,15 @@ mod threading {
 	/// `jrsonet_enter_thread` before doing anything.
 	#[unsafe(no_mangle)]
 	pub unsafe extern "C" fn jrsonnet_exit_thread() -> *mut ThreadCTX {
-		Box::into_raw(Box::new(ThreadCTX {
-			interner: jrsonnet_interner::interop::exit_thread(),
-			gc: unsafe { jrsonnet_gcmodule::interop::exit_thread() },
-		}))
+		let gc = unsafe { jrsonnet_gc::interop::exit_thread() };
+		Box::into_raw(Box::new(ThreadCTX { gc }))
 	}
 
 	#[unsafe(no_mangle)]
 	pub extern "C" fn jrsonnet_reenter_thread(mut ctx: Box<ThreadCTX>) {
 		use std::ptr::null_mut;
-		assert!(
-			!ctx.interner.is_null() && !ctx.gc.is_null(),
-			"reused context?"
-		);
-		unsafe { jrsonnet_interner::interop::reenter_thread(ctx.interner) }
-		unsafe { jrsonnet_gcmodule::interop::reenter_thread(ctx.gc) }
+		unsafe { jrsonnet_gc::interop::reenter_thread(ctx.gc) }
 		// Just in case
-		ctx.interner = null_mut();
 		ctx.gc = null_mut();
 	}
 

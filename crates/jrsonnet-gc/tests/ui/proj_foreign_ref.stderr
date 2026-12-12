@@ -1,0 +1,8 @@
+error: lifetime may not live long enough
+  --> tests/ui/proj_foreign_ref.rs:11:39
+   |
+ 8 |     with_scope(|s| {
+   |                 - has type `&mut jrsonnet_gc::Scope<'1>`
+...
+11 |         let p = Proj::new(text).project(|_| other.0.as_str());
+   |                                             ^^^^^^^^^^^^^^^^ returning this value requires that `'1` must outlive `'static`

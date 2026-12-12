@@ -38,7 +38,7 @@ craneLib.buildPackage {
     mkdir -p $CARGO_ZIGBUILD_CACHE_DIR
 
     HOME=$(mktemp -d)
-    cargo zigbuild --release --locked ${optionalString withExperimentalFeatures "--features=experimental"} --target=${targetTriple}
+    cargo zigbuild --release --locked --features=jrb/aws-lc-rs${optionalString withExperimentalFeatures ",experimental"} --target=${targetTriple}
   '';
 
   doNotPostBuildInstallCargoBinaries = true;

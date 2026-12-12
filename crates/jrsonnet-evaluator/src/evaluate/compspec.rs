@@ -1,177 +1,167 @@
-use std::rc::Rc;
-
 #[cfg(feature = "exp-object-iteration")]
-use jrsonnet_interner::IStr;
+use jrsonnet_gc::IStr;
+use jrsonnet_gc::{GcCellVec, Local, Scope, scope};
 use jrsonnet_types::ValType;
 
 use super::{
-	destructure::{destruct, evaluate_locals_unbound, fill_letrec_binds},
+	destructure::{UnboundLocals, destruct, fill_letrec_binds},
 	evaluate_field_member_static, evaluate_field_member_unbound,
 };
 use crate::{
-	Context, ObjValue, ObjValueBuilder, Result, Thunk, Val,
+	Context, LocalObj, LocalObjBuilder, LocalVal, Result, Thunk,
 	analyze::{
-		ClosureShape, LArrComp, LBind, LCompSpec, LDestruct, LExpr, LFieldMember, LObjComp,
+		ClosureShape, LArrComp, LBind, LCompSpec, LDestruct, LExpr, LFieldMember, LObjComp, LSlot,
 		LocalSlot,
 	},
-	arr::ArrValue,
+	arr::LocalArr,
 	bail,
 	error::ErrorKind::*,
-	evaluate::{evaluate, evaluate_trivial},
+	evaluate::{evaluate, evaluate_trivial, expr_thunk},
+	lir::{Lir, LirExt as _, project_variant},
+	val::HeapVal,
 };
 
-enum CachedOver {
-	Arr(ArrValue),
+#[derive(Clone, Copy)]
+enum CachedOver<'s> {
+	Arr(LocalArr<'s>),
 	#[cfg(feature = "exp-object-iteration")]
-	Obj(ObjValue),
+	Obj(LocalObj<'s>),
 }
 
-trait CompCollector {
+trait CompCollector<'s> {
 	fn reserve(&mut self, _guaranteed: usize) {}
-	fn collect(&mut self, ctx: Context) -> Result<()>;
+	fn collect(&mut self, s: &mut Scope<'s>, ctx: Context<'s>) -> Result<()>;
 }
 
-struct EagerArrCollector<'a> {
-	out: &'a mut Vec<Val>,
+struct LazyArrCollector<'a, 's> {
+	out: &'a mut Vec<Thunk<'s>>,
 	value_shape: &'a ClosureShape,
-	value: &'a LExpr,
+	comp: Lir<'s, LArrComp>,
 }
-impl CompCollector for EagerArrCollector<'_> {
+impl<'s> CompCollector<'s> for LazyArrCollector<'_, 's> {
 	fn reserve(&mut self, size_hint: usize) {
 		self.out.reserve(size_hint);
 	}
-	fn collect(&mut self, ctx: Context) -> Result<()> {
-		if let Some(v) = evaluate_trivial(self.value) {
-			self.out.push(v);
-			return Ok(());
-		}
-		if let LExpr::Slot(slot) = self.value {
-			self.out.push(ctx.slot(*slot).evaluate()?);
-			return Ok(());
-		}
-		let env = Context::enter_using(&ctx, self.value_shape);
-		self.out.push(evaluate(env, self.value)?);
-		Ok(())
-	}
-}
-
-struct LazyArrCollector<'a> {
-	out: &'a mut Vec<Thunk<Val>>,
-	value_shape: &'a ClosureShape,
-	value: &'a Rc<LExpr>,
-}
-impl CompCollector for LazyArrCollector<'_> {
-	fn reserve(&mut self, size_hint: usize) {
-		self.out.reserve(size_hint);
-	}
-	fn collect(&mut self, ctx: Context) -> Result<()> {
-		if let Some(v) = evaluate_trivial(self.value) {
+	fn collect(&mut self, s: &mut Scope<'s>, ctx: Context<'s>) -> Result<()> {
+		let value = self.comp.code().expr(self.comp.value);
+		if let Some(v) = evaluate_trivial(value) {
 			self.out.push(Thunk::evaluated(v));
 			return Ok(());
 		}
-		if let LExpr::Slot(slot) = self.value.as_ref() {
-			self.out.push(ctx.slot(*slot));
+		if let LExpr::Slot(slot) = value {
+			self.out.push(ctx.slot(s, *slot));
 			return Ok(());
 		}
-		let env = Context::enter_using(&ctx, self.value_shape);
-		let value_expr = self.value.clone();
-		self.out.push(Thunk!(move || evaluate(env, &value_expr)));
+		let env = ctx.enter_using(s, self.value_shape);
+		self.out
+			.push(expr_thunk(s, env, self.comp, self.comp.value));
 		Ok(())
 	}
 }
 
-struct ObjCompCollectorStatic<'a> {
-	builder: &'a mut ObjValueBuilder,
+struct ObjCompCollectorStatic<'a, 's> {
+	builder: &'a mut LocalObjBuilder<'s>,
 	frame_shape: &'a ClosureShape,
-	locals: &'a [LBind],
-	field: &'a LFieldMember,
+	locals: Lir<'s, [LBind]>,
+	field: Lir<'s, LFieldMember>,
 }
-impl CompCollector for ObjCompCollectorStatic<'_> {
+impl<'s> CompCollector<'s> for ObjCompCollectorStatic<'_, 's> {
 	fn reserve(&mut self, guaranteed: usize) {
 		self.builder.reserve_fields(guaranteed);
 	}
-	fn collect(&mut self, inner_ctx: Context) -> Result<()> {
+	fn collect(&mut self, s: &mut Scope<'s>, inner_ctx: Context<'s>) -> Result<()> {
 		// Build the object's A-frame fresh per iteration: captures from
 		// the comp's iter ctx, locals = `this` (slot 0, unfilled in the
 		// static path) + member-locals via letrec.
-		let value_ctx = inner_ctx
-			.pack_captures_sup_this(self.frame_shape)
-			.enter(|fill, ctx| {
-				fill_letrec_binds(fill, ctx, self.locals);
-			});
-		evaluate_field_member_static(self.builder, inner_ctx, value_ctx, self.field)
+		let locals = self.locals;
+		let value_ctx = inner_ctx.enter_frame(s, self.frame_shape, |s, fill, ctx| {
+			fill_letrec_binds(s, fill, ctx, locals);
+		});
+		evaluate_field_member_static(s, self.builder, inner_ctx, value_ctx, self.field)
 	}
 }
 
-struct ObjCompCollectorUnbound<'a> {
-	builder: &'a mut ObjValueBuilder,
-	frame_shape: Rc<ClosureShape>,
-	locals: Rc<Vec<LBind>>,
+struct ObjCompCollectorUnbound<'a, 's> {
+	builder: &'a mut LocalObjBuilder<'s>,
+	frame_shape: &'a ClosureShape,
+	locals: Lir<'s, [LBind]>,
 	this_slot: Option<LocalSlot>,
-	field: &'a LFieldMember,
+	field: Lir<'s, LFieldMember>,
 }
-impl CompCollector for ObjCompCollectorUnbound<'_> {
+impl<'s> CompCollector<'s> for ObjCompCollectorUnbound<'_, 's> {
 	fn reserve(&mut self, guaranteed: usize) {
 		self.builder.reserve_fields(guaranteed);
 	}
-	fn collect(&mut self, inner_ctx: Context) -> Result<()> {
-		let uctx = evaluate_locals_unbound(
-			&inner_ctx,
-			&self.frame_shape,
+	fn collect(&mut self, s: &mut Scope<'s>, inner_ctx: Context<'s>) -> Result<()> {
+		let uctx = UnboundLocals::alloc(
+			s,
+			inner_ctx,
+			self.frame_shape,
 			self.this_slot,
-			self.locals.clone(),
+			self.locals,
+			false,
 		);
-		evaluate_field_member_unbound(self.builder, inner_ctx, uctx, self.field)
+		evaluate_field_member_unbound(s, self.builder, inner_ctx, uctx, self.field)
 	}
 }
 
-pub fn evaluate_obj_comp(
-	super_obj: Option<ObjValue>,
-	ctx: Context,
-	comp: &LObjComp,
-) -> Result<Val> {
-	let mut builder = ObjValueBuilder::new();
+pub fn evaluate_obj_comp<'s>(
+	s: &mut Scope<'s>,
+	super_obj: Option<LocalObj<'s>>,
+	ctx: Context<'s>,
+	comp: Lir<'s, LObjComp>,
+) -> Result<LocalVal<'s>> {
+	let mut builder = LocalObjBuilder::new();
 	if let Some(super_obj) = super_obj {
 		builder.with_super(super_obj);
 	}
 
-	let cached_overs = cache_overs(&ctx, &comp.compspecs)?;
+	let specs = comp.project(|c| c.compspecs.as_slice());
+	let cached_overs = cache_overs(s, ctx, specs)?;
 	if comp.this.is_some() || comp.uses_super {
 		evaluate_compspecs(
+			s,
 			ctx,
-			&comp.compspecs,
+			specs,
 			&cached_overs,
 			0,
 			0,
 			&mut ObjCompCollectorUnbound {
 				builder: &mut builder,
-				frame_shape: comp.frame_shape.clone(),
-				locals: comp.locals.clone(),
+				frame_shape: &comp.get().frame_shape,
+				locals: comp.project(|c| c.locals.as_slice()),
 				this_slot: comp.this,
-				field: &comp.field,
+				field: comp.project(|c| &c.field),
 			},
 		)?;
 	} else {
 		evaluate_compspecs(
+			s,
 			ctx,
-			&comp.compspecs,
+			specs,
 			&cached_overs,
 			0,
 			0,
 			&mut ObjCompCollectorStatic {
 				builder: &mut builder,
-				frame_shape: &comp.frame_shape,
-				locals: &comp.locals,
-				field: &comp.field,
+				frame_shape: &comp.get().frame_shape,
+				locals: comp.project(|c| c.locals.as_slice()),
+				field: comp.project(|c| &c.field),
 			},
 		)?;
 	}
 
-	Ok(Val::Obj(builder.build()))
+	Ok(LocalVal::Obj(builder.build(s)))
 }
 
-pub fn evaluate_arr_comp(ctx: Context, comp: &LArrComp) -> Result<Val> {
-	let cached_overs = cache_overs(&ctx, &comp.compspecs)?;
+#[inline(never)]
+pub fn evaluate_arr_comp<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	comp: Lir<'s, LArrComp>,
+) -> Result<LocalVal<'s>> {
+	let specs = comp.project(|c| c.compspecs.as_slice());
+	let cached_overs = cache_overs(s, ctx, specs)?;
 
 	// Eager fast-path: when the comp has only `if` and `for { destruct: Full(_) }`
 	// specs, allocate one iter frame per for-spec and re-set the slot
@@ -189,44 +179,49 @@ pub fn evaluate_arr_comp(ctx: Context, comp: &LArrComp) -> Result<Val> {
 		}) {
 			break 'eager;
 		}
-		let mut out = Vec::new();
+		let out = s.alloc_as::<GcCellVec<HeapVal>>(Vec::new());
 		if evaluate_compspecs_eager(
-			ctx.clone(),
-			&comp.compspecs,
+			s,
+			ctx,
+			specs,
 			&cached_overs,
 			0,
 			0,
-			&mut EagerArrCollector {
-				out: &mut out,
-				value_shape: &comp.value_shape,
-				value: &comp.value,
-			},
+			out,
+			(&comp.get().value_shape, comp.expr(comp.value)),
+			None,
 		)
 		.is_err()
 		{
 			break 'eager;
 		}
-		return Ok(Val::arr(out));
+		return Ok(LocalVal::Arr(LocalArr::eager_from_cell_vec(s, out)));
 	}
 
-	let mut items: Vec<Thunk<Val>> = Vec::new();
+	let mut items: Vec<Thunk<'s>> = Vec::new();
 	evaluate_compspecs(
+		s,
 		ctx,
-		&comp.compspecs,
+		specs,
 		&cached_overs,
 		0,
 		0,
 		&mut LazyArrCollector {
 			out: &mut items,
-			value_shape: &comp.value_shape,
-			value: &comp.value,
+			value_shape: &comp.get().value_shape,
+			comp,
 		},
 	)?;
-	Ok(Val::arr(items))
+	Ok(LocalVal::Arr(LocalArr::lazy(s, items)))
 }
 
-fn cache_overs(ctx: &Context, specs: &[LCompSpec]) -> Result<Vec<Option<CachedOver>>> {
+fn cache_overs<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	specs: Lir<'s, [LCompSpec]>,
+) -> Result<Vec<Option<CachedOver<'s>>>> {
 	specs
+		.get()
 		.iter()
 		.map(|spec| {
 			Ok(match spec {
@@ -235,8 +230,8 @@ fn cache_overs(ctx: &Context, specs: &[LCompSpec]) -> Result<Vec<Option<CachedOv
 					loop_invariant: true,
 					..
 				} => {
-					let val = evaluate(ctx.clone(), over)?;
-					let Val::Arr(arr) = val else {
+					let val = evaluate(s, ctx, specs.expr(*over))?;
+					let LocalVal::Arr(arr) = val else {
 						bail!(InComprehensionCanOnlyIterateOverArray)
 					};
 					Some(CachedOver::Arr(arr))
@@ -247,8 +242,8 @@ fn cache_overs(ctx: &Context, specs: &[LCompSpec]) -> Result<Vec<Option<CachedOv
 					loop_invariant: true,
 					..
 				} => {
-					let val = evaluate(ctx.clone(), over)?;
-					let Val::Obj(obj) = val else {
+					let val = evaluate(s, ctx, specs.expr(*over))?;
+					let LocalVal::Obj(obj) = val else {
 						bail!(TypeMismatch(
 							"object iteration over",
 							vec![jrsonnet_types::ValType::Obj],
@@ -263,30 +258,64 @@ fn cache_overs(ctx: &Context, specs: &[LCompSpec]) -> Result<Vec<Option<CachedOv
 		.collect::<Result<_>>()
 }
 
-fn evaluate_compspecs_eager(
-	ctx: Context,
-	specs: &[LCompSpec],
-	cached_overs: &[Option<CachedOver>],
+fn comp_array<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	cached: Option<CachedOver<'s>>,
+	over: Lir<'s>,
+) -> Result<LocalArr<'s>> {
+	if let Some(CachedOver::Arr(cached)) = cached {
+		return Ok(cached);
+	}
+	let arr_val = evaluate(s, ctx, over)?;
+	let LocalVal::Arr(arr) = arr_val else {
+		bail!(InComprehensionCanOnlyIterateOverArray)
+	};
+	Ok(arr)
+}
+
+fn comp_condition<'s>(s: &mut Scope<'s>, ctx: Context<'s>, cond: Lir<'s>) -> Result<bool> {
+	let val = evaluate(s, ctx, cond)?;
+	let LocalVal::Bool(b) = val else {
+		bail!(TypeMismatch(
+			"if spec condition",
+			vec![ValType::Bool],
+			val.value_type()
+		))
+	};
+	Ok(b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_compspecs_eager<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	specs: Lir<'s, [LCompSpec]>,
+	cached_overs: &[Option<CachedOver<'s>>],
 	idx: usize,
 	guaranteed_reserve: usize,
-	collector: &mut dyn CompCollector,
+	out: Local<'s, GcCellVec<HeapVal>>,
+	value: (&ClosureShape, Lir<'s>),
+	env: Option<Context<'s>>,
 ) -> Result<()> {
 	if idx >= specs.len() {
-		collector.reserve(guaranteed_reserve);
-		return collector.collect(ctx);
+		out.reserve(guaranteed_reserve);
+		let (value_shape, value) = value;
+		let v = if let Some(v) = evaluate_trivial(value.get()) {
+			v
+		} else if let LExpr::Slot(slot) = value.get() {
+			ctx.slot_value(s, *slot)?
+		} else {
+			let env = env.unwrap_or_else(|| ctx.enter_using(s, value_shape));
+			evaluate(s, env, value)?
+		};
+		out.push(v);
+		return Ok(());
 	}
-	match &specs[idx] {
+	match &specs.get()[idx] {
 		LCompSpec::If(cond) => {
-			let val = evaluate(ctx.clone(), cond)?;
-			let Val::Bool(b) = val else {
-				bail!(TypeMismatch(
-					"if spec condition",
-					vec![ValType::Bool],
-					val.value_type()
-				))
-			};
-			if b {
-				evaluate_compspecs_eager(ctx, specs, cached_overs, idx + 1, 0, collector)?;
+			if comp_condition(s, ctx, specs.expr(*cond))? {
+				evaluate_compspecs_eager(s, ctx, specs, cached_overs, idx + 1, 0, out, value, env)?;
 			}
 		}
 		LCompSpec::For {
@@ -295,35 +324,46 @@ fn evaluate_compspecs_eager(
 			over,
 			..
 		} => {
-			let arr = if let Some(CachedOver::Arr(cached)) = &cached_overs[idx] {
-				cached.clone()
-			} else {
-				let arr_val = evaluate(ctx.clone(), over)?;
-				let Val::Arr(arr) = arr_val else {
-					bail!(InComprehensionCanOnlyIterateOverArray)
-				};
-				arr
-			};
-			let inner_reserve = guaranteed_reserve.max(1) * arr.len() as usize;
+			let arr = comp_array(s, ctx, cached_overs[idx], specs.expr(*over))?;
+			let inner_reserve = guaranteed_reserve.max(1) * arr.len();
 			match destruct {
 				LDestruct::Full(slot) => {
-					Context::enter_iter(&ctx, frame_shape, |it| {
-						for (i, item) in arr.iter().enumerate() {
-							let item = item?;
-							let ctx = it.create(|f| {
+					let packed = ctx.pack_captures_sup_this(s, frame_shape);
+					let mut reuse = true;
+					let shared = packed.enter(s, |_, _, _| {});
+					let shared_env = (idx + 1 == specs.len()
+						&& !value.0.captures.is_empty()
+						&& value
+							.0
+							.captures
+							.iter()
+							.all(|c| matches!(c, LSlot::Capture(_))))
+					.then(|| shared.enter_using(s, value.0));
+					for i in 0..arr.len32() {
+						scope!(let c, s);
+						let item = arr.get32(c, i)?.expect("in bounds");
+						reuse = reuse && !shared.escaped();
+						let (inner, env) = if reuse {
+							shared.replace_local(*slot, Thunk::evaluated(item));
+							(shared, shared_env)
+						} else {
+							let inner = packed.enter(c, |_, f, _| {
 								f.set(*slot, Thunk::evaluated(item));
-							})?;
-							evaluate_compspecs_eager(
-								ctx,
-								specs,
-								cached_overs,
-								idx + 1,
-								if i == 0 { inner_reserve } else { 0 },
-								collector,
-							)?;
-						}
-						Ok(())
-					})?;
+							});
+							(inner, None)
+						};
+						evaluate_compspecs_eager(
+							c,
+							inner,
+							specs,
+							cached_overs,
+							idx + 1,
+							if i == 0 { inner_reserve } else { 0 },
+							out,
+							value,
+							env,
+						)?;
+					}
 				}
 				// TODO: Should not be eager? CoW won't work here
 				#[cfg(feature = "exp-destruct")]
@@ -339,53 +379,40 @@ fn evaluate_compspecs_eager(
 }
 
 #[allow(clippy::too_many_lines)]
-fn evaluate_compspecs(
-	ctx: Context,
-	specs: &[LCompSpec],
-	cached_overs: &[Option<CachedOver>],
+fn evaluate_compspecs<'s>(
+	s: &mut Scope<'s>,
+	ctx: Context<'s>,
+	specs: Lir<'s, [LCompSpec]>,
+	cached_overs: &[Option<CachedOver<'s>>],
 	idx: usize,
 	guaranteed_reserve: usize,
-	collector: &mut dyn CompCollector,
+	collector: &mut dyn CompCollector<'s>,
 ) -> Result<()> {
 	if idx >= specs.len() {
 		collector.reserve(guaranteed_reserve);
-		return collector.collect(ctx);
+		return collector.collect(s, ctx);
 	}
-	match &specs[idx] {
+	let spec = specs.project(|v| &v[idx]);
+	match spec.get() {
 		LCompSpec::If(cond) => {
-			let val = evaluate(ctx.clone(), cond)?;
-			let Val::Bool(b) = val else {
-				bail!(TypeMismatch(
-					"if spec condition",
-					vec![ValType::Bool],
-					val.value_type()
-				))
-			};
-			if b {
-				evaluate_compspecs(ctx, specs, cached_overs, idx + 1, 0, collector)?;
+			if comp_condition(s, ctx, specs.expr(*cond))? {
+				evaluate_compspecs(s, ctx, specs, cached_overs, idx + 1, 0, collector)?;
 			}
 		}
 		LCompSpec::For {
-			frame_shape,
-			destruct: dst,
-			over,
-			..
+			frame_shape, over, ..
 		} => {
-			let arr = if let Some(CachedOver::Arr(cached)) = &cached_overs[idx] {
-				cached.clone()
-			} else {
-				let arr_val = evaluate(ctx.clone(), over)?;
-				let Val::Arr(arr) = arr_val else {
-					bail!(InComprehensionCanOnlyIterateOverArray)
-				};
-				arr
-			};
-			let inner_reserve = guaranteed_reserve.max(1) * arr.len() as usize;
-			for (i, item) in arr.iter_lazy().enumerate() {
-				let inner_ctx = ctx.pack_captures_sup_this(frame_shape).enter(|fill, ctx| {
-					destruct(dst, fill, item, ctx);
+			let dst = project_variant!(spec, LCompSpec::For { destruct, .. } => destruct);
+			let arr = comp_array(s, ctx, cached_overs[idx], specs.expr(*over))?;
+			let inner_reserve = guaranteed_reserve.max(1) * arr.len();
+			let packed = ctx.pack_captures_sup_this(s, frame_shape);
+			for i in 0..arr.len32() {
+				let item = arr.get_lazy32(s, i).expect("in bounds");
+				let inner_ctx = packed.enter(s, |s, fill, ctx| {
+					destruct(s, dst, fill, item, ctx);
 				});
 				evaluate_compspecs(
+					s,
 					inner_ctx,
 					specs,
 					cached_overs,
@@ -400,16 +427,16 @@ fn evaluate_compspecs(
 			frame_shape,
 			key,
 			visibility,
-			value,
 			over,
 			..
 		} => {
 			use jrsonnet_ir::Visibility;
-			let obj = if let Some(CachedOver::Obj(cached)) = &cached_overs[idx] {
-				cached.clone()
+			let value = project_variant!(spec, LCompSpec::ForObj { value, .. } => value);
+			let obj = if let Some(CachedOver::Obj(cached)) = cached_overs[idx] {
+				cached
 			} else {
-				let val = evaluate(ctx.clone(), over)?;
-				let Val::Obj(obj) = val else {
+				let val = evaluate(s, ctx, specs.expr(*over))?;
+				let LocalVal::Obj(obj) = val else {
 					bail!(TypeMismatch(
 						"object iteration over",
 						vec![ValType::Obj],
@@ -419,6 +446,7 @@ fn evaluate_compspecs(
 				obj
 			};
 			let fields = obj.fields_with_visibility(
+				s,
 				#[cfg(feature = "exp-preserve-order")]
 				false,
 			);
@@ -431,16 +459,18 @@ fn evaluate_compspecs(
 				})
 				.collect();
 			let inner_reserve = guaranteed_reserve.max(1) * pairs.len();
+			let packed = ctx.pack_captures_sup_this(s, frame_shape);
 			for (i, (field_name, _)) in pairs.into_iter().enumerate() {
-				let key_val = Val::string(field_name.clone());
+				let key_val = LocalVal::string(field_name.clone());
 				let value_thunk = obj
-					.get_lazy(field_name.clone())
+					.get_lazy(s, field_name.clone())
 					.expect("field exists, just enumerated");
-				let inner_ctx = ctx.pack_captures_sup_this(frame_shape).enter(|fill, ctx| {
+				let inner_ctx = packed.enter(s, |s, fill, ctx| {
 					fill.set(*key, Thunk::evaluated(key_val));
-					destruct(value, fill, value_thunk, &ctx);
+					destruct(s, value, fill, value_thunk, ctx);
 				});
 				evaluate_compspecs(
+					s,
 					inner_ctx,
 					specs,
 					cached_overs,

@@ -1,8 +1,7 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1184
 expression: v
-input_file: crates/jrsonnet-peg-parser/src/tests/comment_eof.jsonnet
+input_file: crates/jrsonnet-ir-parser/src/tests/comment_eof.jsonnet
 ---
 Obj(
     MemberList(
@@ -13,7 +12,7 @@ Obj(
                 FieldMember {
                     name: Fixed(
                         "a",
-                    ) from virtual:<test>:1-2,
+                    ) from 1-2,
                     plus: false,
                     params: None,
                     visibility: Normal,

@@ -20,12 +20,13 @@ craneLib.buildPackage {
       || (lib.hasSuffix "\.ungram" path)
       || (lib.hasSuffix "\.golden" path)
       || (lib.hasSuffix "\.snap" path)
+      || (lib.hasSuffix "\.stderr" path)
       || (craneLib.filterCargoSources path type);
   };
   pname = "jrsonnet";
   version = "current${optionalString withExperimentalFeatures "-experimental"}";
 
-  cargoExtraArgs = "--locked --features=mimalloc${optionalString withExperimentalFeatures ",experimental"}";
+  cargoExtraArgs = "--locked --features=mimalloc,jrb/aws-lc-rs${optionalString withExperimentalFeatures ",experimental"}";
   cargoTestExtraArgs = "--workspace";
 
   CPP_JSONNET_FOR_TESTS = cpp-jsonnet-for-tests;

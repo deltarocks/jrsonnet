@@ -1,8 +1,7 @@
 ---
 source: crates/jrsonnet-ir-parser/src/lib.rs
-assertion_line: 1184
 expression: v
-input_file: crates/jrsonnet-peg-parser/src/tests/array_comp.jsonnet
+input_file: crates/jrsonnet-ir-parser/src/tests/array_comp.jsonnet
 ---
 Arr(
     [
@@ -10,11 +9,11 @@ Arr(
             Apply(
                 Index {
                     indexable: Var(
-                        "std" from virtual:<test>:3-6,
+                        "std" from 3-6,
                     ),
                     parts: [
                         IndexPart {
-                            span: virtual:<test>:7-15,
+                            span: 7-15,
                             value: Trivial(
                                 Str(
                                     "deepJoin",
@@ -26,22 +25,22 @@ Arr(
                 ArgsDesc {
                     unnamed: [
                         Var(
-                            "x" from virtual:<test>:16-17,
+                            "x" from 16-17,
                         ),
                     ],
                     names: [],
                     values: [],
-                } from virtual:<test>:15-18,
+                } from 15-18,
                 false,
             ),
             [
                 ForSpec(
                     ForSpecData {
                         destruct: Full(
-                            "x" from virtual:<test>:23-24,
+                            "x" from 23-24,
                         ),
                         over: Var(
-                            "arr" from virtual:<test>:28-31,
+                            "arr" from 28-31,
                         ),
                     },
                 ),
@@ -49,34 +48,34 @@ Arr(
         ),
         ArrComp(
             Var(
-                "a" from virtual:<test>:35-36,
+                "a" from 35-36,
             ),
             [
                 ForSpec(
                     ForSpecData {
                         destruct: Full(
-                            "a" from virtual:<test>:41-42,
+                            "a" from 41-42,
                         ),
                         over: Var(
-                            "b" from virtual:<test>:46-47,
+                            "b" from 46-47,
                         ),
                     },
                 ),
                 IfSpec(
                     IfSpecData {
-                        span: virtual:<test>:48-50,
+                        span: 48-50,
                         cond: Var(
-                            "c" from virtual:<test>:51-52,
+                            "c" from 51-52,
                         ),
                     },
                 ),
                 ForSpec(
                     ForSpecData {
                         destruct: Full(
-                            "e" from virtual:<test>:57-58,
+                            "e" from 57-58,
                         ),
                         over: Var(
-                            "f" from virtual:<test>:62-63,
+                            "f" from 62-63,
                         ),
                     },
                 ),

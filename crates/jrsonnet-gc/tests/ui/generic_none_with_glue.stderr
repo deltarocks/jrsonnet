@@ -1,0 +1,29 @@
+error[E0080]: evaluation panicked: gc type has drop glue but is declared #[gc(drop = none)]
+ --> $RUST/core/src/panic.rs
+  |
+  |           $crate::panicking::panic_fmt($crate::const_format_args!($($t)+));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `<Pair<std::string::String, u32> as jrsonnet_gc::gcbox::HasVTable>::VTABLE` failed here
+  |
+ ::: src/gcbox.rs
+  |
+  | /             assert!(
+  | |                 !matches!(T::DROP, DropKind::None),
+  | |                 "gc type has drop glue but is declared #[gc(drop = none)]"
+  | |             );
+  | |_____________- in this macro invocation
+
+note: erroneous constant encountered
+ --> src/scope.rs
+  |
+  |         let raw = self.alloc_with::<T>(value, T::VTABLE);
+  |                                               ^^^^^^^^^
+
+note: the above error was encountered while instantiating `fn jrsonnet_gc::Scope::<'_>::alloc_as::<Pair<String, u32>>`
+  --> tests/ui/generic_none_with_glue.rs:12:10
+   |
+12 |       let p = s.alloc_as::<Pair<String, u32>>(PairRooted {
+   |  _____________^
+13 | |         a: String::new(),
+14 | |         b: 1,
+15 | |     });
+   | |______^
